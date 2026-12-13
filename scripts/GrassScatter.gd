@@ -98,6 +98,10 @@ var _cell_slots: Dictionary = {}
 var _free_slots: Array[PackedInt32Array] = []
 var _dirty_slots: Array[PackedInt32Array] = []
 var _dirty_i: Array[int] = []
+# 每档待上传槽位集合：同一槽位一个周期只入队一次。
+# 旧实现 free 与 realloc 各 append 一次，且跨周期不清，队列涨到 200 万级。
+var _dirty_set: Array[Dictionary] = []
+var _upload_tier: int = 0  # 逐帧轮转起点：一帧只上传一档，避免多块缓冲同时重传
 var _tier_pack: Array[PackedFloat32Array] = []
 var _tier_write: Array[int] = [0, 0, 0, 0]
 var _cache_sig: String = ""
@@ -216,6 +220,7 @@ func _ready() -> void:
 		_free_slots.append(PackedInt32Array())
 		_dirty_slots.append(PackedInt32Array())
 		_dirty_i.append(0)
+		_dirty_set.append({})
 	print("GRASS scatter ready chunks=", _chunk_offsets.size(), " tiers=", TIER_COUNT)
 
 
@@ -660,7 +665,9 @@ func _reset_cache() -> void:
 		_free_slots[t] = PackedInt32Array()
 		_dirty_slots[t] = PackedInt32Array()
 		_dirty_i[t] = 0
+		_dirty_set[t].clear()
 		_mm[t].visible_instance_count = 0
+	_upload_tier = 0
 	_grid_dirty = true
 
 
@@ -841,6 +848,15 @@ func _pack_points(cell: Vector2i, tier: int, pts: PackedFloat32Array) -> PackedF
 	return pack
 
 
+## 槽位入队上传：同一周期同一槽位只保留最终状态，避免 free + realloc 重复写。
+func _mark_dirty(tier: int, slot: int) -> void:
+	var marked: Dictionary = _dirty_set[tier]
+	if marked.has(slot):
+		return
+	marked[slot] = true
+	_dirty_slots[tier].append(slot)
+
+
 func _free_cell(cell: Vector2i) -> void:
 	var slot: Dictionary = _cell_slots.get(cell, {})
 	if slot.is_empty():
@@ -859,7 +875,7 @@ func _free_cell(cell: Vector2i) -> void:
 		pack[o + 6] = 0.0
 		pack[o + 7] = 0.0
 		pack[o + 8] = 0.0
-		_dirty_slots[tier].append(s)
+		_mark_dirty(tier, s)
 		_free_slots[tier].append(s)
 	_cell_slots.erase(cell)
 
@@ -918,7 +934,7 @@ func _merge_workers() -> void:
 			var dst: int = s * FLOATS_PER
 			for f in range(FLOATS_PER):
 				buf[dst + f] = pack[src + f]
-			_dirty_slots[tier].append(s)
+			_mark_dirty(tier, s)
 	# 清掉不在视野内的 cell 缓存（保留槽位表待复用）
 	for cell: Vector2i in _cell_pack.keys():
 		if not _desired.has(cell):
@@ -936,15 +952,21 @@ func _merge_workers() -> void:
 
 
 ## 只上传脏槽位（P9 缓存核心：移动时不再整批重传 16 万株）。
+## A1：逐帧轮转一档，单档吃满预算。每帧只让一块 MultiMesh 缓冲变脏，
+##     避免四档同时重传带来的 GPU 带宽尖峰；同时 tier1/2/3 不再永久饿死。
 func _apply_budget(budget_us: int) -> void:
 	var t0: int = Time.get_ticks_usec()
-	for tier in range(TIER_COUNT):
+	for k in range(TIER_COUNT):
+		var tier: int = (_upload_tier + k) % TIER_COUNT
 		var dirty: PackedInt32Array = _dirty_slots[tier]
+		if _dirty_i[tier] >= dirty.size():
+			continue
 		var mm: MultiMesh = _mm[tier]
 		var pack: PackedFloat32Array = _tier_pack[tier]
+		var marked: Dictionary = _dirty_set[tier]
 		while _dirty_i[tier] < dirty.size():
 			if Time.get_ticks_usec() - t0 > budget_us:
-				return
+				break
 			var s: int = dirty[_dirty_i[tier]]
 			var o: int = s * FLOATS_PER
 			var basis: Basis = Basis(
@@ -954,9 +976,15 @@ func _apply_budget(budget_us: int) -> void:
 			var xf: Transform3D = Transform3D(basis, Vector3(pack[o + 9], pack[o + 10], pack[o + 11]))
 			mm.set_instance_transform(s, xf)
 			mm.set_instance_custom_data(s, Color(pack[o + 12], pack[o + 13], pack[o + 14], pack[o + 15]))
+			marked.erase(s)
 			_dirty_i[tier] += 1
-		dirty.clear()
-		_dirty_i[tier] = 0
+		if _dirty_i[tier] >= dirty.size():
+			dirty.clear()
+			_dirty_i[tier] = 0
+			marked.clear()
+		_upload_tier = (tier + 1) % TIER_COUNT
+		return  # 本帧只碰一档：多档同帧变脏会触发多块大缓冲重传
+
 
 
 func _process(_delta: float) -> void:

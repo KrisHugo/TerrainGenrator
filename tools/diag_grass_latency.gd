@@ -73,8 +73,12 @@ func _dirty_remaining() -> int:
 
 
 func _forward_missing() -> int:
-	var yaw: float = float(_player.get("_yaw"))
-	var dir: Vector2 = Vector2(sin(yaw), cos(yaw))
+	# 必须用相机实际朝向；yaw 推导的方向与 -basis.z 相反，会采样到相机背后。
+	var cam: Camera3D = _main.get_viewport().get_camera_3d()
+	var fwd3: Vector3 = (-cam.global_transform.basis.z).normalized() if cam != null else Vector3.FORWARD
+	var dir: Vector2 = Vector2(fwd3.x, fwd3.z).normalized()
+	if dir.length_squared() < 0.01:
+		dir = Vector2(0.0, 1.0)
 	var side: Vector2 = Vector2(dir.y, -dir.x)
 	var slots: Dictionary = _scatter.get("_cell_slots")
 	var missing: int = 0
@@ -237,8 +241,11 @@ func _process(delta: float) -> bool:
 
 	# 合并完成后的脏槽位仍要逐帧上传，这段才是真正"新草上屏"的等待。
 	for c: Dictionary in _cycles:
+		var since_merge: int = _frame - int(c["frame_start"]) - int(c["frames"])
 		if int(c["drain_frames"]) < 0 and _dirty_remaining() == 0:
-			c["drain_frames"] = _frame - int(c["frame_start"]) - int(c["frames"])
+			c["drain_frames"] = since_merge
+		# 合并当帧槽位表最完整；延后采样会撞上下一次重建的 free 阶段，误报缺草。
+		if int(c["missing"]) < 0 and since_merge >= 0:
 			c["missing"] = _forward_missing()
 
 	if _frame > 120 + MAX_FRAMES:
