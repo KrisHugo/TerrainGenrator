@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://dh5ijhhos4yih"
+path="res://.godot/imported/terrain_bake.glsl-3206607718ff9ea21ee0c6c13171a5f4.res"
+
+[deps]
+
+source_file="res://shaders/terrain_bake.glsl"
+dest_files=["res://.godot/imported/terrain_bake.glsl-3206607718ff9ea21ee0c6c13171a5f4.res"]
+
+[params]
+

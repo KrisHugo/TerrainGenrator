@@ -1,0 +1,35 @@
+[gd_scene load_steps=4 format=3]
+
+[ext_resource type="Script" path="res://tools/GrassBladePreview.gd" id="1_preview"]
+[ext_resource type="Shader" path="res://shaders/grass_blade_preview.gdshader" id="2_shader"]
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_blade"]
+shader = ExtResource("2_shader")
+shader_parameters = {
+"debug_view": 0
+}
+
+[sub_resource type="Environment" id="Environment_preview"]
+background_mode = 1
+background_color = Color(0.10, 0.13, 0.17, 1)
+ambient_light_color = Color(1, 1, 1, 1)
+ambient_light_energy = 0.5
+
+[node name="GrassBladePreview" type="Node3D"]
+script = ExtResource("1_preview")
+
+[node name="Blade" type="MeshInstance3D" parent="."]
+material_override = SubResource("ShaderMaterial_blade")
+
+[node name="CameraOrtho" type="Camera3D" parent="."]
+projection = 1
+size = 1.55
+near = 0.01
+far = 100.0
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.86, -0.35, 0.36, 0, 0.66, 0.75, -0.5, -0.66, 0.57, 0, 3, 0)
+light_energy = 1.0
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_preview")

@@ -1,0 +1,83 @@
+[gd_scene load_steps=6 format=3 uid="uid://bterrainmain"]
+
+[ext_resource type="Script" path="res://scripts/Main.gd" id="1_main"]
+[ext_resource type="Script" path="res://scripts/TerrainWorld.gd" id="2_world"]
+[ext_resource type="Script" path="res://scripts/FirstPersonController.gd" id="3_player"]
+[ext_resource type="Script" path="res://scripts/HighDensityGrass.gd" id="4_hdgrass"]
+
+[sub_resource type="CapsuleShape3D" id="CapsuleShape3D_1"]
+radius = 0.35
+height = 1.8
+
+
+[sub_resource type="Environment" id="Environment_1"]
+background_mode = 1
+background_color = Color(0.78, 0.87, 0.94, 1)
+ambient_light_color = Color(0.58, 0.68, 0.80, 1)
+ambient_light_energy = 0.16
+fog_enabled = true
+fog_color = Color(0.78, 0.87, 0.94, 1)
+fog_density = 0.0000035
+
+[node name="Main" type="Node3D"]
+script = ExtResource("1_main")
+
+[node name="TerrainWorld" type="Node3D" parent="."]
+script = ExtResource("2_world")
+seed = 1
+preset = "default_v33"
+use_hydro = true
+use_lod = true
+vertical_exaggeration = 1.8
+
+[node name="HighDensityGrass" type="Node3D" parent="."]
+script = ExtResource("4_hdgrass")
+
+[node name="Player" type="CharacterBody3D" parent="."]
+script = ExtResource("3_player")
+walk_speed = 14.0
+sprint_speed = 42.0
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Player"]
+position = Vector3(0, 0.9, 0)
+shape = SubResource("CapsuleShape3D_1")
+
+[node name="Camera3D" type="Camera3D" parent="Player"]
+attributes = "res://camera_attributes.tres"
+position = Vector3(0, 1.75, 0)
+fov = 75.0
+near = 0.3
+far = 900000.0
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+# 低角度斜射（约 30°）：坡面法线与光方向夹角变化大，明暗对比明显，
+# 顶点法线对光照的影响肉眼可辨；高角度接近顶光时所有坡面亮度几乎相同。
+transform = Transform3D(0.83, -0.50, 0.24, 0, 0.44, 0.83, -0.56, -0.75, 0.35, 0, 120000, 0)
+light_energy = 1.65
+shadow_enabled = false
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_1")
+
+[node name="HUD" type="CanvasLayer" parent="."]
+
+[node name="Info" type="Label" parent="HUD"]
+offset_left = 16.0
+offset_top = 12.0
+offset_right = 960.0
+offset_bottom = 60.0
+theme_override_font_sizes/font_size = 16
+
+[node name="Status" type="Label" parent="HUD"]
+offset_left = 16.0
+offset_top = 64.0
+offset_right = 960.0
+offset_bottom = 122.0
+theme_override_font_sizes/font_size = 14
+
+[node name="Help" type="Label" parent="HUD"]
+offset_left = 16.0
+offset_top = 680.0
+offset_right = 1260.0
+offset_bottom = 712.0
+theme_override_font_sizes/font_size = 13

@@ -1,0 +1,242 @@
+class_name ToonStyle
+extends RefCounted
+## 风格化总控：色板 LUT、主题（昼夜）、太阳/雾/天空参数。
+## 设计原则：写实里的"阴影=变暗"在这里改成"阴影=换一套颜色"，
+## 所以每个群系都有 亮/中/暗 三个独立设计的颜色（暗部偏冷紫蓝）。
+## 美术要调整风格只需改这里的表，不用碰地形/水面着色器。
+
+const BIOMES: Array[String] = ["ocean", "grass", "forest", "desert", "snow", "rock"]
+const ROW_SHADOW: int = 0
+const ROW_MID: int = 1
+const ROW_BRIGHT: int = 2
+
+## 色板行顺序：0=暗部 1=中间调 2=亮部；列顺序 = BIOMES。
+const THEMES: Dictionary = {
+	"day": {
+		"label": "白昼 · 暖阳",
+		"pal": [
+			["#25355F", "#2E6E93", "#74C6B7"],  # ocean
+			["#4A547E", "#6E9B52", "#B8CA70"],  # grass
+			["#34456E", "#3F7A50", "#7FAE64"],  # forest
+			["#8D7896", "#C6A36A", "#EFD39A"],  # desert
+			["#8494C0", "#CFD8E8", "#FFF6DE"],  # snow
+			["#565C7E", "#918B88", "#C8BDAE"],  # rock
+		],
+		"sun_dir": Vector3(-0.84, 0.32, -0.44),
+		"sun_color": Color(1.0, 0.94, 0.82),
+		"sun_energy": 1.0,
+		"ambient": Color(0.42, 0.50, 0.66),
+		"fog": Color(0.74, 0.85, 0.91),
+		"sky_top": Color(0.34, 0.58, 0.82),
+		"sky_mid": Color(0.70, 0.84, 0.92),
+		"sky_low": Color(0.94, 0.91, 0.82),
+		"cloud": Color(0.98, 0.96, 0.90),
+		"cloud_dark": Color(0.72, 0.78, 0.86),
+		"water_shallow": Color(0.42, 0.82, 0.78),
+		"water_mid": Color(0.18, 0.52, 0.70),
+		"water_deep": Color(0.13, 0.20, 0.42),
+		"foam": Color(0.96, 0.98, 0.92),
+		"glitter": Color(1.0, 0.95, 0.72),
+	},
+	"dusk": {
+		"label": "黄昏 · 琥珀",
+		"pal": [
+			["#2B2C5A", "#6E608C", "#E7A37B"],
+			["#514268", "#A78052", "#E8B866"],
+			["#332F5C", "#6B6A55", "#C99363"],
+			["#7A5670", "#C98C5E", "#F7C987"],
+			["#8E7BA8", "#E4B9A6", "#FFE3BC"],
+			["#4E4568", "#8F7580", "#D6A990"],
+		],
+		"sun_dir": Vector3(-0.84, 0.30, -0.45),
+		"sun_color": Color(1.0, 0.66, 0.42),
+		"sun_energy": 1.05,
+		"ambient": Color(0.38, 0.32, 0.52),
+		"fog": Color(0.86, 0.62, 0.58),
+		"sky_top": Color(0.28, 0.26, 0.56),
+		"sky_mid": Color(0.78, 0.44, 0.48),
+		"sky_low": Color(1.0, 0.76, 0.52),
+		"cloud": Color(1.0, 0.82, 0.68),
+		"cloud_dark": Color(0.56, 0.38, 0.56),
+		"water_shallow": Color(0.44, 0.72, 0.72),
+		"water_mid": Color(0.28, 0.38, 0.66),
+		"water_deep": Color(0.14, 0.14, 0.36),
+		"foam": Color(1.0, 0.90, 0.80),
+		"glitter": Color(1.0, 0.78, 0.46),
+	},
+	"night": {
+		"label": "夜色 · 月蓝",
+		"pal": [
+			["#101A38", "#1B3E66", "#4E86A8"],
+			["#20284C", "#3C5C63", "#7B9A8B"],
+			["#182341", "#2C4E52", "#61857A"],
+			["#393453", "#6A6270", "#A69A9B"],
+			["#3F4C74", "#8796B6", "#D3DEF0"],
+			["#252C4A", "#535D70", "#8C99A6"],
+		],
+		"sun_dir": Vector3(0.42, 0.62, 0.66),
+		"sun_color": Color(0.66, 0.78, 1.0),
+		"sun_energy": 0.85,
+		"ambient": Color(0.20, 0.26, 0.44),
+		"fog": Color(0.14, 0.19, 0.34),
+		"sky_top": Color(0.05, 0.08, 0.22),
+		"sky_mid": Color(0.12, 0.18, 0.38),
+		"sky_low": Color(0.24, 0.30, 0.48),
+		"cloud": Color(0.52, 0.60, 0.78),
+		"cloud_dark": Color(0.18, 0.24, 0.42),
+		"water_shallow": Color(0.24, 0.50, 0.62),
+		"water_mid": Color(0.12, 0.28, 0.50),
+		"water_deep": Color(0.06, 0.10, 0.26),
+		"foam": Color(0.80, 0.92, 1.0),
+		"glitter": Color(0.90, 0.95, 1.0),
+	},
+}
+
+const DEFAULT_THEME: String = "day"
+
+## 风场（世界空间）：方向 xz（已归一化）、幅度系数、行波波数。
+## 昼夜/天气联动时只需在这里改，装饰物 shader 的风摆会跟着变。
+const WIND_DIR: Vector2 = Vector2(0.82, 0.57)
+const WIND_STRENGTH: float = 1.0
+const WIND_WAVENUM: float = 0.0042  # 约 240m 一个行波周期
+
+## 风格化数值调参总入口（美术调手感只改这里，shader 里的默认值仅为兜底）。
+## 与主题相关的颜色/太阳/雾色不在此表——那些在每个 THEMES 里按 LUT 切换。
+const SHADER_PARAMS: Dictionary = {
+	# 地形：三阶色板
+	"band_width": 0.02,         # 色阶过渡带半宽（越小越硬）
+	"facet_strength": 0.32,     # 面法向刻面色调强度
+	"jitter_strength": 0.075,   # 面片确定性拼色幅度
+	"dither_amount": 0.004,     # 半调防色带强度（乘 lod_fade）
+	"tint_strength": 0.42,      # 世界空间低频色块强度
+	# P0-1 全链路大气透视：地形/水面/草/树石共用同一组色带雾距离。
+	# 旧值 900→900000 在 1km 处 f≈1e-6，等于没有雾；现在近端 120m 起、
+	# 远端 880m 尽，让远环/远景草原自然融进主题雾色。
+	"fog_near": 120.0,
+	"fog_far": 880.0,
+	# 水面
+	"wave_amp": 1.4,            # Gerstner 波起伏幅度
+	"depth_half": 1440.0,       # 海底纹理覆盖半径
+	# 天空 / 体积云
+	"cloud_speed": 0.025,
+	"cloud_coverage": 0.45,     # 云量（体积云的覆盖率入口）
+	# 全屏轮廓
+	"outline_strength": 0.55,   # Sobel 线强度
+	"outline_ink_r": 0.10,
+	"outline_ink_g": 0.12,
+	"outline_ink_b": 0.20,
+	# P4-A 草地工程包：密度场 / 三层 LOD 淡出 / 阵风
+	"grass_density": 1.0,       # 密度场整体倍率（每格候选数 = dens*倍率*2.4 + 抖动）
+	"grass_fade_near": 120.0,   # 第 3 片叶开始淡出距离
+	"grass_fade_mid": 380.0,    # 第 2 片叶开始淡出距离
+	"grass_fade_far": 1100.0,   # 整株塌平消失距离
+	"grass_alpha_edge": 0.82,   # 中远景 alpha clip 削叶阈值
+	"grass_gust": 0.35,         # 稀疏草装饰的阵风场强度
+	# P5 连片草地：草皮底纹 + 高密度近景草丛
+	"grass_carpet_strength": 0.45,  # 地表连续草色带强度（只做背景色，草海靠真叶片）
+	"grass_carpet_scale": 0.085,    # 草皮低频色块频率（噪声周期 ~12m，禁止 0.3m 高频糊块）
+	"grass_carpet_fade": 300.0,     # 草皮色块随距离淡出（远环只留群系色）
+	"grass_field_step": 2.4,        # 近景草皮格距（米；每个实例是一整块密草）
+	"grass_field_radius": 175.0,    # 高密度草丛覆盖半径
+	"grass_field_chunk": 87.5,      # 草丛分块尺寸（视锥剔除粒度）
+	"grass_field_inner": 125.0,     # 边缘淡出起点（到中心距离）
+	"grass_field_cover_bias": 0.28, # 连片覆盖阈值（越低草越多）
+	"grass_field_cover_width": 0.16,# 连片边缘软宽度
+	"grass_field_blades": 36,       # 每块草皮叶片数（6x6 铺满整格）
+	"grass_field_height": 0.68,     # 草叶基准高度（米）
+	"grass_field_width": 0.12,      # 草叶半宽（米）
+	"grass_field_sway": 0.30,       # 连片草地风摆幅度
+	"grass_field_gust": 0.50,       # 连片草地阵风强度
+	"grass_field_fade_near": 85.0,  # 外层叶片开始收起
+	"grass_field_fade_mid": 150.0,  # 中层叶片开始收起
+	"grass_field_fade_far": 175.0,  # 草丛整体消失
+	# 斜坡可走性：与 FirstPersonController.floor_max_angle 同源（度）。
+	"walkable_angle_deg": 50.0,
+	# P9 偶发飓风：多数时间平静，每隔约一分钟来一次压倒式草浪扫过。
+	"grass_hurricane_period": 54.0,   # 两次飓风的平均间隔（秒）
+	"grass_hurricane_peak": 0.10,     # 峰值窗口占周期比例（~5.4s）
+	"grass_hurricane_strength": 2.6,  # 额外弯折量（米，1.2m 草叶 = 压到近地面）
+	"grass_hurricane_wavelength": 42.0, # 空间波前宽度（米）
+	"grass_hurricane_speed": 26.0,    # 波前推进速度（米/秒）
+}
+
+
+## 把风格化数值统一写入一个 ShaderMaterial。
+## 只写数值型 uniform；颜色/纹理/太阳/雾色由地形/水面各自的 theme 应用函数负责。
+static func apply_params(mat: ShaderMaterial) -> void:
+	if mat == null:
+		return
+	# Godot 4.7 的 ShaderMaterial 没有 has_parameter()；对材质不存在的 uniform
+	# 直接 set_shader_parameter 是安全的（静默忽略），故全部直写。
+	# 地形两条路径 + 水面共用的数值参数
+	for key: String in ["band_width", "facet_strength", "jitter_strength",
+			"dither_amount", "tint_strength", "fog_near", "fog_far",
+			"wave_amp", "depth_half", "cloud_speed", "cloud_coverage"]:
+		mat.set_shader_parameter(key, float(SHADER_PARAMS[key]))
+	# 全屏轮廓
+	mat.set_shader_parameter("strength", float(SHADER_PARAMS["outline_strength"]))
+	mat.set_shader_parameter("ink", Color(
+		float(SHADER_PARAMS["outline_ink_r"]),
+		float(SHADER_PARAMS["outline_ink_g"]),
+		float(SHADER_PARAMS["outline_ink_b"])))
+
+
+## P0-1：把雾色与雾距统一注入一个自定义雾着色器。
+## 地形/水面在 sRGB 空间混雾后自行 pow(2.2) 转线性；草/树石用 : source_color
+## 在线性空间混，不可再 pow（P8 夜间泛白就是混错色彩空间）。
+## apply_params() 已写 fog_near/fog_far，这里只补主题雾色；独立调用也安全。
+static func apply_fog(mat: ShaderMaterial, theme_name: String = DEFAULT_THEME) -> void:
+	if mat == null:
+		return
+	mat.set_shader_parameter("fog_color", theme(theme_name).get("fog", Color(0.74, 0.85, 0.91)))
+	mat.set_shader_parameter("fog_near", float(SHADER_PARAMS["fog_near"]))
+	mat.set_shader_parameter("fog_far", float(SHADER_PARAMS["fog_far"]))
+
+
+static func theme_names() -> Array:
+	return ["day", "dusk", "night"]
+
+
+## 昼夜循环的活动主题包：由 Main 在每帧用 SkyLookModel.sample() 灌入。
+## 空字典 = 未启用循环，theme()/palette_*() 回到离散三档（回归工具与静态档）。
+## 非空时 theme(name) 的 name 参数被忽略 —— 循环中间态没有档名。
+static var live_bundle: Dictionary = {}
+
+
+static func theme(name: String) -> Dictionary:
+	if not live_bundle.is_empty():
+		return live_bundle
+	return THEMES.get(name, THEMES["day"])
+
+
+static func label(name: String) -> String:
+	return str(theme(name).get("label", name))
+
+
+## 生成 6 列（群系）× 3 行（暗/中/亮）的色板纹理。
+static func palette_texture(name: String = DEFAULT_THEME) -> ImageTexture:
+	var t: Dictionary = theme(name)
+	var img: Image = Image.create(BIOMES.size(), 3, false, Image.FORMAT_RGBA8)
+	var rows: Array = t["pal"]
+	for b in range(BIOMES.size()):
+		var triple: Array = rows[b]
+		for r in range(3):
+			var v = triple[r]
+			var c: Color = v if v is Color else Color.html(str(v))
+			# Image 的 y=0 在顶部，Godot 纹理 UV 的 v=0 也在顶部：
+			# 直接写 y=r，shader 里 uv.y=(r+0.5)/3 就精确命中该行。
+			img.set_pixel(b, r, Color(c.r, c.g, c.b, 1.0))
+	# 采样端着色器统一声明 filter_nearest，这里不设置纹理过滤属性。
+	return ImageTexture.create_from_image(img)
+
+
+static func biome_id(name: String) -> float:
+	var i: int = BIOMES.find(name)
+	return float(maxi(i, 0))
+
+
+static func palette_color(name: String, biome: int, row: int) -> Color:
+	var t: Dictionary = theme(name)
+	var rows: Array = t["pal"]
+	var v = rows[biome][row]
+	return v if v is Color else Color.html(str(v))

@@ -1,0 +1,7 @@
+.git/
+.godot/
+.workbuddy/
+_lib_sources/
+assets/
+baseline/
+*.miora
