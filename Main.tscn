@@ -71,8 +71,8 @@ theme_override_font_sizes/font_size = 16
 [node name="Status" type="Label" parent="HUD"]
 offset_left = 16.0
 offset_top = 64.0
-offset_right = 960.0
-offset_bottom = 122.0
+offset_right = 1120.0
+offset_bottom = 148.0
 theme_override_font_sizes/font_size = 14
 
 [node name="Help" type="Label" parent="HUD"]

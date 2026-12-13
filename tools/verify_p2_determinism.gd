@@ -12,6 +12,8 @@ var _fails: int = 0
 var _base_version: int = -1
 var _sig_a: Dictionary = {}
 var _sig_b: Dictionary = {}
+var _grass_a: Dictionary = {}
+var _grass_b: Dictionary = {}
 var _center_a: Vector2 = Vector2.ZERO
 var _center_b: Vector2 = Vector2.ZERO
 
@@ -68,6 +70,47 @@ func _decor_map(center: Vector2) -> Dictionary:
 			m[key] = "%.4f|%.4f|%.4f" % [sy, buf[o + 12], buf[o + 13]]
 		out[kind] = m
 	return out
+
+## 取当前已打包草实例的世界签名。key 用绝对世界坐标，value 含完整 16 float，
+## 因此滑格后若复用 pack 的 field_origin/高度/法线不一致，这里会立刻暴露。
+func _grass_world_map(center: Vector2) -> Dictionary:
+	var out: Dictionary = {}
+	var tile: float = float(_scatter.get("tile_size"))
+	var packs: Dictionary = _scatter.get("_cell_pack")
+	for z in range(-6, 7):
+		for i in range(-6, 7):
+			var cc: Vector2i = Vector2i(
+					floori((center.x + float(i) * 12.0) / tile),
+					floori((center.y + float(z) * 12.0) / tile))
+			var by_tier: Dictionary = packs.get(cc, {})
+			if by_tier.is_empty():
+				continue
+			var tier: int = int(by_tier.keys()[0])
+			var buf: PackedFloat32Array = by_tier.get(tier, PackedFloat32Array())
+			for k in range(buf.size() / 16):
+				var o: int = k * 16
+				var key: String = "%.2f|%.2f" % [buf[o + 9], buf[o + 11]]
+				var vals: Array = []
+				for f in range(16):
+					vals.append("%.4f" % buf[o + f])
+				out[key] = "%d|%s" % [tier, str(vals)]
+	return out
+
+
+func _compare_grass_world() -> void:
+	var common: int = 0
+	var bad: int = 0
+	for key: String in _grass_a.keys():
+		if not _grass_b.has(key):
+			continue
+		common += 1
+		if str(_grass_a[key]) != str(_grass_b[key]):
+			bad += 1
+	_check(common >= 20, "grass_world_common",
+			"跨 64m 滑格后共同世界草株 %d" % common)
+	_check(bad == 0, "grass_world_stable",
+			"跨 64m 滑格后签名不一致 %d（pack 必须按绝对世界坐标复用）" % bad)
+
 
 func _compare_decor() -> void:
 	for kind: String in ["tree", "rock"]:
@@ -151,8 +194,10 @@ func _process(_delta: float) -> bool:
 	if _step == 0:
 		_center_a = Vector2(_world._center_committed)
 		_sig_a = _decor_map(_center_a)
+		_grass_a = _grass_world_map(_center_a)
 		_base_version = int(_world._decor_version)
-		var moved: Vector2 = _center_a + Vector2(float(_world.center_snap), 0.0)
+		# 3 个吸附步约 67.5m，跨过草场 8×8 cell = 64m 量化块，覆盖 B2 滑格路径。
+		var moved: Vector2 = _center_a + Vector2(float(_world.center_snap) * 3.0, 0.0)
 		# 控制器每帧把 world.center 写回玩家位置，必须同步搬玩家，否则下一帧会被覆盖。
 		_player.global_position = Vector3(moved.x, _player.global_position.y, moved.y)
 		_world.center = moved
@@ -164,9 +209,11 @@ func _process(_delta: float) -> bool:
 			return false
 		_center_b = Vector2(_world._center_committed)
 		_sig_b = _decor_map(_center_b)
-		_check(_center_b.distance_to(_center_a) >= float(_world.center_snap) * 0.5,
+		_grass_b = _grass_world_map(_center_b)
+		_check(_center_b.distance_to(_center_a) >= float(_world.center_snap) * 2.5,
 				"center_moved", "中心 %s -> %s" % [str(_center_a), str(_center_b)])
 		_compare_decor()
+		_compare_grass_world()
 		_grass_tier_check()
 		return _finish()
 	return false

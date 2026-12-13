@@ -252,6 +252,34 @@ func _on_rings_updated() -> void:
 	_refresh_hud()
 
 
+static func _fmt_count(v: float) -> String:
+	if v >= 1000000.0:
+		return "%.2fM" % (v / 1000000.0)
+	if v >= 1000.0:
+		return "%.1fK" % (v / 1000.0)
+	return "%d" % int(v)
+
+
+func _render_stats_text() -> String:
+	# Performance 的渲染计数是上一帧聚合值；HUD 每 0.2s 刷新，避免数字跳得看不清。
+	# RENDER_TOTAL_PRIMITIVES_IN_FRAME 在 Forward+ 下即本帧三角形/图元数。
+	var fps: float = float(Performance.get_monitor(Performance.TIME_FPS))
+	var fps_text: String = "%.1f FPS / %.1f ms" % [fps, 1000.0 / maxf(fps, 0.001)]
+	if fps <= 0.01:
+		fps_text = "采样中"
+	var draws: float = float(Performance.get_monitor(
+			Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME))
+	var tris: float = float(Performance.get_monitor(
+			Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME))
+	var objects: float = float(Performance.get_monitor(
+			Performance.RENDER_TOTAL_OBJECTS_IN_FRAME))
+	var vram_mib: float = float(Performance.get_monitor(
+			Performance.RENDER_VIDEO_MEM_USED)) / 1048576.0
+	return "渲染: %s  |  Draw %s  |  三角面 %s  |  对象 %s  |  显存 %.1f MiB" % [
+		fps_text, _fmt_count(draws), _fmt_count(tris), _fmt_count(objects), vram_mib,
+	]
+
+
 func _refresh_hud() -> void:
 	if world == null or player == null:
 		return
@@ -282,7 +310,8 @@ func _refresh_hud() -> void:
 	status_label.text = (player.position_info()
 		+ "\n环带(自动跟随): " + world.ring_status()
 		+ "  采样复用 %d / 新算 %d" % [int(st2["reused"]), int(st2["computed"])]
-		+ "\n高密度草海(K): " + hg)
+		+ "\n高密度草海(K): " + hg
+		+ "\n" + _render_stats_text())
 	help_label.text = ("点击画面锁定鼠标 · WASD 移动 · 鼠标环视 · Shift 冲刺 · "
 		+ "空格 跳跃 · F 飞行/降落 · C 下降 · [ / ] 地形挡位 · T 昼/暮/夜/循环 · "
 		+ "G 循环速度 · V 云档位(体积云/片云) · K 高密度草海 · F2 调试视图(当前:%s) · Esc 释放鼠标　|　地形随角色实时异步生成" % str(DEBUG_LABELS[_debug_view]))

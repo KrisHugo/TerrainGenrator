@@ -20,6 +20,9 @@ const CHUNK_PATH := "res://assets/grass_chunks_8m.bin"
 const SHADER_PATH := "res://shaders/grass_wind.gdshader"
 const FLOATS_PER: int = 16  # xaxis3 yaxis3 zaxis3 origin3 + phase, tint, wx, wz
 const TIER_COUNT: int = 4
+## B2：一个量化块（8 cell = 64m）切成 12 个格间距，保持原密度格 65×65 的采样粒度，
+## 同时保证新旧格在重叠区逐点对齐（64m = 12 × 5.333m）。
+const GRID_LATTICE_PER_QUANT: int = 12
 
 @export var density_map: Texture2D
 @export var height_map: Texture2D
@@ -72,6 +75,16 @@ var _rt_center: Vector2i = Vector2i(99999, 99999)
 var _rt_quant: Vector2i = Vector2i(99999, 99999)
 var _rt_rect: Rect2 = Rect2()
 var _grid_dirty: bool = true
+## B2：运行时格改成 4m 世界格（tile_size/2），64m 量化步长正好是 16 个格间距。
+## 中心跨量化块时新旧格在重叠区逐点对齐，只需重算进入的边条，并可复用重叠区打包。
+var _grid_step_m: float = 0.0
+var _grid_n: int = 0
+var _grid_prev_rect: Rect2 = Rect2()
+var _grid_prev_n: int = 0
+var _grid_safe_rect: Rect2 = Rect2()
+var _hg_prev: PackedFloat32Array = PackedFloat32Array()
+var _rd_prev: PackedFloat32Array = PackedFloat32Array()
+var _rg_prev: PackedFloat32Array = PackedFloat32Array()
 
 var _pattern: PackedVector2Array = PackedVector2Array()
 var _chunk_offsets: PackedInt32Array = PackedInt32Array()
@@ -125,6 +138,8 @@ var _desired: Dictionary = {}
 var _work_items: Array[Vector2i] = []
 var _worker_out: Array = []
 var _worker_cache: Array = []
+var _worker_point_ms: Array[int] = []
+var _worker_pack_ms: Array[int] = []
 var _group_id: int = -1
 var _grid_id: int = -1
 var _phase: int = 0   # 0 idle / 1 grid / 2 worker group
@@ -133,6 +148,9 @@ var _total: int = 0
 var _busy: bool = false
 var _last_ms: int = 0
 var _build_start_ms: int = 0
+var _grid_ms: int = 0
+var _worker_ms: int = 0
+var _merge_ms: int = 0
 var _build_focus: Vector3 = Vector3.ZERO
 var _cull_fwd: Vector3 = Vector3.FORWARD
 var _last_cull_fwd: Vector3 = Vector3.FORWARD
@@ -157,15 +175,45 @@ func _reprepare_runtime() -> void:
 	var q: Vector2i = Vector2i(
 		floori(float(_center.x) / float(grid_quant_cells)) * grid_quant_cells,
 		floori(float(_center.y) / float(grid_quant_cells)) * grid_quant_cells)
-	if q != _rt_quant:
-		_rt_quant = q
-		var pad: float = radius + float(grid_quant_cells) * tile_size
-		var origin: Vector2 = Vector2(q.x, q.y) * tile_size
-		_rt_rect = Rect2(origin - Vector2(pad, pad), Vector2(pad * 2.0, pad * 2.0))
-		terrain_rect = _rt_rect
-		_grid_dirty = true
-		for mat: ShaderMaterial in _mats:
-			mat.set_shader_parameter("field_origin", terrain_rect.position)
+	if q == _rt_quant:
+		return
+	_rt_quant = q
+	# B2：量化块 64m = 12 个格间距。pad 也取整到格步长，
+	# 于是新旧矩形在重叠区的格点世界坐标完全一致，可以逐点复用。
+	# 格数保持 65×65（与原密度格一致），避免细化采样意外改变草密度。
+	var step: float = tile_size * float(grid_quant_cells) / float(GRID_LATTICE_PER_QUANT)
+	var pad_raw: float = radius + float(grid_quant_cells) * tile_size
+	var pad: float = ceili(pad_raw / step) * step
+	var origin := Vector2(
+		floorf((float(q.x) * tile_size - pad) / step) * step,
+		floorf((float(q.y) * tile_size - pad) / step) * step)
+	# 保存旧格用于边条增量重建。_build_height_grid/_build_density_grid 跑在 worker 里，
+	# 这里复制一次，主线程随后不会再写这些数组。
+	_grid_prev_rect = terrain_rect if not _hg_data.is_empty() else Rect2()
+	_grid_prev_n = _hg_cur_n if not _hg_data.is_empty() else 0
+	_hg_prev = _hg_data.duplicate()
+	_rd_prev = _rd_data.duplicate()
+	_rg_prev = _rg_data.duplicate()
+	_grid_step_m = step
+	_grid_n = int(round(pad * 2.0 / step)) + 1
+	_hg_cur_n = _grid_n
+	_rd_n = _grid_n
+	_rt_rect = Rect2(origin, Vector2(pad * 2.0, pad * 2.0))
+	terrain_rect = _rt_rect
+	_grid_dirty = true
+	# 安全复用区：离新旧矩形边界至少一格 + 半 cell。区域内的 cell 双线性插值
+	# 用到的四个格点在新旧格里是同一世界点，打包结果可原样沿用。
+	_grid_safe_rect = Rect2()
+	if _grid_prev_rect.size.x > 0.0 and _rt_rect.size.x > 0.0:
+		var inter: Rect2 = _grid_prev_rect.intersection(_rt_rect)
+		var margin: float = step + tile_size * 0.5
+		if inter.size.x > margin * 2.0 and inter.size.y > margin * 2.0:
+			_grid_safe_rect = Rect2(inter.position + Vector2(margin, margin),
+					inter.size - Vector2(margin * 2.0, margin * 2.0))
+	# B1：风相位坐标改为绝对世界坐标，field_origin 固定为原点。
+	# 这样滑格后复用旧 pack 时 v_world 不会跟着 origin 漂移。
+	for mat: ShaderMaterial in _mats:
+		mat.set_shader_parameter("field_origin", Vector2.ZERO)
 
 
 func _ready() -> void:
@@ -345,20 +393,45 @@ func _sample_h(wx: float, wz: float) -> float:
 	return lerpf(top, bot, fy)
 
 
+## 旧格索引：只有格点世界坐标完全对齐才返回有效索引。
+## 这是 B2 边条复用的前提——错一格就不能复用，否则同一世界点会取到不同近似值。
+func _prev_grid_ij(wx: float, wz: float) -> Vector2i:
+	if _hg_prev.is_empty() or _grid_prev_n <= 1 or _grid_prev_rect.size.x <= 0.0:
+		return Vector2i(-1, -1)
+	var sx: float = _grid_prev_rect.size.x / float(_grid_prev_n - 1)
+	var sz: float = _grid_prev_rect.size.y / float(_grid_prev_n - 1)
+	var fx: float = (wx - _grid_prev_rect.position.x) / sx
+	var fz: float = (wz - _grid_prev_rect.position.y) / sz
+	var i: int = roundi(fx)
+	var j: int = roundi(fz)
+	if i < 0 or j < 0 or i >= _grid_prev_n or j >= _grid_prev_n:
+		return Vector2i(-1, -1)
+	if absf(fx - float(i)) > 0.01 or absf(fz - float(j)) > 0.01:
+		return Vector2i(-1, -1)
+	return Vector2i(i, j)
+
+
 func _build_height_grid() -> void:
-	var n: int = 97 if runtime_mode else _hg_n
+	var n: int = _hg_n if not runtime_mode else maxi(_grid_n, 2)
 	_hg_cur_n = n
 	var step_x: float = terrain_rect.size.x / float(n - 1)
 	var step_z: float = terrain_rect.size.y / float(n - 1)
 	_hg_data.resize(n * n * 3)
+	var use_prev: bool = runtime_mode and not _hg_prev.is_empty() and _grid_prev_n == n
 	for j in range(n):
 		for i in range(n):
 			var wx: float = terrain_rect.position.x + float(i) * step_x
 			var wz: float = terrain_rect.position.y + float(j) * step_z
-			_hg_data[(i + j * n) * 3] = _sample_h(wx, wz)
+			var ij: Vector2i = _prev_grid_ij(wx, wz) if use_prev else Vector2i(-1, -1)
+			if ij.x >= 0:
+				# 重叠区格点完全对齐：高度是纯函数，直接复用旧格。
+				_hg_data[(i + j * n) * 3] = _hg_prev[(ij.x + ij.y * _grid_prev_n) * 3]
+			else:
+				_hg_data[(i + j * n) * 3] = _sample_h(wx, wz)
 	var inv_dx: float = 1.0 / (2.0 * step_x)
 	var inv_dz: float = 1.0 / (2.0 * step_z)
 	var hgrad: float = 1.0 if runtime_mode else height_scale
+	# 法线依赖周围格，边界带必须重算；n=85 时全量刷一次也只有 7k 点，代价可忽略。
 	for j in range(n):
 		var j0: int = maxi(j - 1, 0)
 		var j1: int = mini(j + 1, n - 1)
@@ -423,15 +496,30 @@ func _sample_d(wx: float, wz: float) -> float:
 func _build_density_grid() -> void:
 	if not runtime_mode or world == null or not is_instance_valid(world):
 		return
-	var n: int = _rd_n
+	var n: int = maxi(_grid_n, 2)
+	_rd_n = n
 	_rd_data.resize(n * n)
 	_rg_data.resize(n * n)
 	var step_x: float = terrain_rect.size.x / float(n - 1)
 	var step_z: float = terrain_rect.size.y / float(n - 1)
+	var use_prev: bool = not _rd_prev.is_empty() and _grid_prev_n == n
 	for j in range(n):
 		var wz: float = terrain_rect.position.y + float(j) * step_z
 		for i in range(n):
 			var wx: float = terrain_rect.position.x + float(i) * step_x
+			var ij: Vector2i = _prev_grid_ij(wx, wz) if use_prev else Vector2i(-1, -1)
+			var copy_ok: bool = ij.x >= 0
+			if copy_ok:
+				# 新旧格边界附近的坡度/草高会受新进入的边条影响，必须重算两圈。
+				var near_old: bool = (ij.x <= 2 or ij.y <= 2
+						or ij.x >= _grid_prev_n - 3 or ij.y >= _grid_prev_n - 3)
+				var near_new: bool = (i <= 2 or j <= 2 or i >= n - 3 or j >= n - 3)
+				copy_ok = not near_old and not near_new
+			if copy_ok:
+				var pi: int = ij.x + ij.y * _grid_prev_n
+				_rd_data[j * n + i] = _rd_prev[pi]
+				_rg_data[j * n + i] = _rg_prev[pi]
+				continue
 			var cover: float = world.grass_cover_at(wx, wz)
 			if height_coupling:
 				var q: Vector3 = _grid_query(wx, wz)
@@ -600,7 +688,9 @@ func _compute_cull_planes() -> void:
 
 
 func _cell_in_frustum(cell: Vector2i) -> bool:
-	if not _cull_enabled or _hg_data.is_empty():
+	# 滑格当帧 terrain_rect 已前移但格数据还在 worker 里重建，旧数据配新 rect 会误剔除；
+	# 这一轮先保守收全视野，下一轮再用新格精确剔除。
+	if not _cull_enabled or _grid_dirty or _hg_data.is_empty():
 		return true
 	var cx: float = (float(cell.x) + 0.5) * tile_size
 	var cz: float = (float(cell.y) + 0.5) * tile_size
@@ -668,6 +758,13 @@ func _reset_cache() -> void:
 		_dirty_set[t].clear()
 		_mm[t].visible_instance_count = 0
 	_upload_tier = 0
+	# seed/preset 变了：旧格不是同一地形定义，禁止边条复用，整格重建。
+	_grid_prev_rect = Rect2()
+	_grid_prev_n = 0
+	_grid_safe_rect = Rect2()
+	_hg_prev = PackedFloat32Array()
+	_rd_prev = PackedFloat32Array()
+	_rg_prev = PackedFloat32Array()
 	_grid_dirty = true
 
 
@@ -721,6 +818,17 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 	for cell: Vector2i in _cell_slots.keys():
 		if not _desired.has(cell) or int(_desired[cell]) != int(_cell_slots[cell]["tier"]):
 			_free_cell(cell)
+	# B1+B2：滑格时只丢弃边界带的打包/点集缓存。安全区内格点世界坐标未变，
+	# 旧 pack 可以原样复用；不再每次跨 64m 全量重打包 2000–4000 个 cell。
+	if _grid_dirty:
+		for cell: Vector2i in _cell_pack.keys():
+			var wp := Vector2((float(cell.x) + 0.5) * tile_size,
+					(float(cell.y) + 0.5) * tile_size)
+			if _grid_safe_rect.has_point(wp):
+				continue
+			_cell_pack.erase(cell)
+			_cache.erase(cell)
+			_cache_order.erase(cell)
 	# 识别命中缓存的 cell，剩余进 worker
 	_work_items.clear()
 	_gen += 1
@@ -744,14 +852,12 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 			_cell_pack.erase(old)
 	_busy = true
 	_build_start_ms = t0
+	_grid_ms = 0
+	_worker_ms = 0
+	_merge_ms = 0
 	if _grid_dirty:
 		_phase = 1
 		_grid_id = WorkerThreadPool.add_task(Callable(self, "_grid_thread"), true, "grass_grid")
-		# 格重建后所有已打包 cell 的高度都过期，直接全部重生成
-		_cell_pack.clear()
-		for cell: Vector2i in _build_cells:
-			if not _work_items.has(cell):
-				_work_items.append(cell)
 	else:
 		_launch_workers()
 
@@ -760,16 +866,24 @@ func _grid_thread() -> void:
 	if runtime_mode:
 		_build_height_grid()
 		_build_density_grid()
+		# 旧格已用完，释放峰值内存；下一轮滑格会重新快照。
+		_hg_prev = PackedFloat32Array()
+		_rd_prev = PackedFloat32Array()
+		_rg_prev = PackedFloat32Array()
 	_grid_dirty = false
 
 
 func _launch_workers() -> void:
 	_worker_out = []
 	_worker_cache = []
+	_worker_point_ms = []
+	_worker_pack_ms = []
 	var n: int = clampi(worker_count, 1, 16)
 	for wi in range(n):
 		_worker_out.append([])
 		_worker_cache.append({})
+		_worker_point_ms.append(0)
+		_worker_pack_ms.append(0)
 	_phase = 2
 	_group_id = WorkerThreadPool.add_group_task(Callable(self, "_worker_generate"), n)
 
@@ -779,16 +893,24 @@ func _worker_generate(wi: int) -> void:
 	var pc: Dictionary = _worker_cache[wi]
 	var n: int = clampi(worker_count, 1, 16)
 	var i: int = wi
+	var point_ms: int = 0
+	var pack_ms: int = 0
 	while i < _work_items.size():
 		var cell: Vector2i = _work_items[i]
 		var tier: int = int(_desired.get(cell, -1))
 		if tier >= 0:
 			# 仍按目标档打包：远 tier 的点集本来就已抽稀，打包完整 tier0 会
 			# 把总计算量放大数倍（实测 2.3s→3.7s）。点集复用由 _chunk_points 完成。
+			var pt0: int = Time.get_ticks_msec()
 			var pts: PackedFloat32Array = _chunk_points(cell, tier, pc)
+			point_ms += Time.get_ticks_msec() - pt0
+			var pk0: int = Time.get_ticks_msec()
 			var pack: PackedFloat32Array = _pack_points(cell, tier, pts)
+			pack_ms += Time.get_ticks_msec() - pk0
 			out.append([cell, tier, pack])
 		i += n
+	_worker_point_ms[wi] = point_ms
+	_worker_pack_ms[wi] = pack_ms
 
 
 ## 把某 cell 的点集打包成 16 floats/株（不触碰共享 MultiMesh，worker 安全）。
@@ -841,8 +963,10 @@ func _pack_points(cell: Vector2i, tier: int, pts: PackedFloat32Array) -> PackedF
 		pack[b + 11] = wz
 		pack[b + 12] = TerrainKernel.hash2(kx + 5, kz * 13, seed + 25)
 		pack[b + 13] = TerrainKernel.hash2(kx + 9, kz * 17, seed + 26)
-		pack[b + 14] = wx - terrain_rect.position.x
-		pack[b + 15] = wz - terrain_rect.position.y
+		# B1：绝对世界坐标。旧版相对 terrain_rect 的偏移会在滑格时整体漂移，
+		# 导致 shader 的 v_world 与复用 pack 不一致；field_origin 已固定为原点。
+		pack[b + 14] = wx
+		pack[b + 15] = wz
 		written += 1
 	pack.resize(written * FLOATS_PER)
 	return pack
@@ -945,10 +1069,6 @@ func _merge_workers() -> void:
 	_phase = 0
 	_busy = false
 	_last_ms = Time.get_ticks_msec() - _build_start_ms
-	print("GRASS rebuild done cells=", _build_cells.size(), " total=", _total,
-		" tiers=", str([_tier_write[0], _tier_write[1], _tier_write[2], _tier_write[3]]),
-		" hits=", _cache_hits, " miss=", _cache_misses, " reuse=", _slot_reuse,
-		" ms=", _last_ms)
 
 
 ## 只上传脏槽位（P9 缓存核心：移动时不再整批重传 16 万株）。
@@ -1002,10 +1122,27 @@ func _process(_delta: float) -> void:
 	if _busy:
 		if _phase == 1 and WorkerThreadPool.is_task_completed(_grid_id):
 			WorkerThreadPool.wait_for_task_completion(_grid_id)
+			_grid_ms = Time.get_ticks_msec() - _build_start_ms
 			_launch_workers()
 		elif _phase == 2 and WorkerThreadPool.is_group_task_completed(_group_id):
 			WorkerThreadPool.wait_for_group_task_completion(_group_id)
+			_worker_ms = Time.get_ticks_msec() - _build_start_ms - _grid_ms
+			var merge_t0: int = Time.get_ticks_msec()
 			_merge_workers()
+			_merge_ms = Time.get_ticks_msec() - merge_t0
+			var pt_ms: int = 0
+			var pk_ms: int = 0
+			for ms: int in _worker_point_ms:
+				pt_ms += ms
+			for ms: int in _worker_pack_ms:
+				pk_ms += ms
+			print("GRASS rebuild done cells=", _build_cells.size(), " total=", _total,
+					" tiers=", str([_tier_write[0], _tier_write[1],
+							_tier_write[2], _tier_write[3]]),
+					" hits=", _cache_hits, " miss=", _cache_misses,
+					" reuse=", _slot_reuse, " ms=", _last_ms,
+					" grid=", _grid_ms, " worker=", _worker_ms,
+					" point=", pt_ms, " pack=", pk_ms, " merge=", _merge_ms)
 	_apply_budget(upload_budget_us)
 
 

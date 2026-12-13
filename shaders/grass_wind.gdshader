@@ -4,7 +4,7 @@ shader_type spatial;
 render_mode cull_disabled, depth_prepass_alpha;
 
 // ---- 逐株数据（由 GrassScatter 写入 MultiMesh.INSTANCE_CUSTOM）----
-// r = 逐株相位种子（烘焙时由世界格 hash），g = 色调变体，b/a = 世界 XZ 相对 field_origin。
+// r = 逐株相位种子（烘焙时由世界格 hash），g = 色调变体，b/a = 绝对世界 XZ。
 // 注意：相位用世界坐标 hash，不用 INSTANCE_ID —— 避免天气/风向改变时相位跟着实例顺序跳。
 
 // ---- 任务 3：风 ----
