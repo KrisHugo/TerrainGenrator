@@ -15,6 +15,7 @@ extends Node3D
 
 const GrassBladeMesh := preload("res://scripts/GrassBladeMesh.gd")
 const ToonStyle := preload("res://scripts/ToonStyle.gd")
+const CoverageField := preload("res://scripts/CoverageField.gd")
 const PATTERN_PATH := "res://assets/grass_poisson_8m.bin"
 const CHUNK_PATH := "res://assets/grass_chunks_8m.bin"
 const SHADER_PATH := "res://shaders/grass_wind.gdshader"
@@ -23,6 +24,12 @@ const TIER_COUNT: int = 4
 ## B2：一个量化块（8 cell = 64m）切成 12 个格间距，保持原密度格 65×65 的采样粒度，
 ## 同时保证新旧格在重叠区逐点对齐（64m = 12 × 5.333m）。
 const GRID_LATTICE_PER_QUANT: int = 12
+## 阶段 3：解析配额。40×40 均匀网格作位置骨架，第 k 株只由 (cell, k) 决定，
+## tier 不进入位置 hash；四档共用同一序列，按 stride 1/2/10/30 取子集。
+const QUOTA_GRID: int = 40
+const MAX_PER_CELL: int = 1600
+const QUOTA_STEPS: Array[int] = [1, 2, 10, 30]
+const QUOTA_PERM_COUNT: int = 4
 
 @export var density_map: Texture2D
 @export var height_map: Texture2D
@@ -67,6 +74,8 @@ const GRID_LATTICE_PER_QUANT: int = 12
 
 @export_range(0.05, 1.0, 0.05) var preview_density: float = 1.0
 @export var use_l1_blade: bool = true
+## 阶段 3 A/B：true=CoverageField 解析配额；false=旧的逐点密度拒绝（保留作对照）。
+@export var quota_mode: bool = true
 
 # 运行时注入
 var world: TerrainWorld = null
@@ -118,6 +127,7 @@ var _upload_tier: int = 0  # 逐帧轮转起点：一帧只上传一档，避免
 var _tier_pack: Array[PackedFloat32Array] = []
 var _tier_write: Array[int] = [0, 0, 0, 0]
 var _cache_sig: String = ""
+var _quota_perms: Array = []
 var _cache_order: Array[Vector2i] = []
 var _cache_hits: int = 0
 var _cache_misses: int = 0
@@ -217,6 +227,7 @@ func _reprepare_runtime() -> void:
 
 
 func _ready() -> void:
+	_ensure_quota_perms()
 	if runtime_mode:
 		_reprepare_runtime()
 	else:
@@ -625,6 +636,8 @@ func _chunk_points(c: Vector2i, tier: int, pc: Dictionary) -> PackedFloat32Array
 func _runtime_chunk_points(c: Vector2i, tier: int, pc: Dictionary) -> PackedFloat32Array:
 	if pc.has(c):
 		return (pc[c] as Array)[tier]
+	if quota_mode:
+		return _runtime_chunk_points_quota(c, tier, pc)
 	var steps: Array[int] = [1, 2, 10, 30]
 	var ox: float = float(c.x) * tile_size
 	var oz: float = float(c.y) * tile_size
@@ -658,6 +671,81 @@ func _runtime_chunk_points(c: Vector2i, tier: int, pc: Dictionary) -> PackedFloa
 		sets.append(buf)
 	pc[c] = sets
 	return sets[tier]
+
+
+## 阶段 3：解析配额。只读 CoverageField.grass_density 单通道。
+## tier0 基准 n0=round(grass_density*MAX_PER_CELL)；tier1/2/3 是同一序列的
+## stride 子集，位置只由 (cell_x, cell_y, k) 决定，tier 不进入 hash。
+func _runtime_chunk_points_quota(c: Vector2i, tier: int, pc: Dictionary) -> PackedFloat32Array:
+	if pc.has(c):
+		return (pc[c] as Array)[tier]
+	var ox: float = float(c.x) * tile_size
+	var oz: float = float(c.y) * tile_size
+	var cell_m: float = tile_size / float(QUOTA_GRID)
+	# 密度用世界 seed（与 _build_density_grid / 地形一致）；位置 hash 仍用 scatter seed。
+	var world_seed: int = seed
+	if world != null and is_instance_valid(world):
+		world_seed = int(world.seed)
+	var gd: float = float(CoverageField.sample(c.x, c.y, world_seed)["grass_density"])
+	var n0: int = clampi(roundi(gd * float(MAX_PER_CELL)), 0, MAX_PER_CELL)
+	var perm: PackedInt32Array = _quota_perm_for(c)
+	var offset: int = int(TerrainKernel.hash2(c.x, c.y, seed + 602)
+			* float(MAX_PER_CELL)) % MAX_PER_CELL
+	var sets: Array = []
+	for t in range(TIER_COUNT):
+		var step: int = QUOTA_STEPS[t]
+		var cnt: int = ceili(float(n0) / float(step))
+		var buf := PackedFloat32Array()
+		buf.resize(cnt * 2)
+		var w: int = 0
+		for idx in range(cnt):
+			var k: int = idx * step
+			if k >= n0:
+				break
+			# 位置骨架：40×40 网格的第 k 个槽位（由 cell 级固定置换打散）。
+			var slot: int = perm[(k + offset) % MAX_PER_CELL]
+			var gx: int = slot % QUOTA_GRID
+			var gz: int = slot / QUOTA_GRID
+			# 抖动只依赖 (cell,k)：同一株草在四档位置完全相同。
+			var h1: float = TerrainKernel.hash2(c.x * MAX_PER_CELL + k,
+					c.y * MAX_PER_CELL - k, seed + 501)
+			var h2: float = TerrainKernel.hash2(c.x * MAX_PER_CELL + k + 911,
+					c.y * MAX_PER_CELL - k - 577, seed + 502)
+			buf[w] = ox + (float(gx) + 0.15 + h1 * 0.7) * cell_m
+			buf[w + 1] = oz + (float(gz) + 0.15 + h2 * 0.7) * cell_m
+			w += 2
+		buf.resize(w)
+		sets.append(buf)
+	pc[c] = sets
+	return sets[tier]
+
+
+## cell 级固定置换：4 份预生成 Fisher-Yates，按 cell hash 选一份 + 旋转偏移。
+## 任意前缀都是均匀子集，且与 n0/tier 无关；置换本身不依赖 seed。
+func _ensure_quota_perms() -> void:
+	# 必须在主线程、worker 启动前完成；worker 只读，避免懒加载竞态。
+	if _quota_perms.size() == QUOTA_PERM_COUNT:
+		return
+	_quota_perms.clear()
+	for p in range(QUOTA_PERM_COUNT):
+		var perm := PackedInt32Array()
+		perm.resize(MAX_PER_CELL)
+		for i in range(MAX_PER_CELL):
+			perm[i] = i
+		var state: int = 0x9E3779B9 + p * 0x85EBCA6B
+		for i in range(MAX_PER_CELL - 1, 0, -1):
+			state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
+			var j: int = state % (i + 1)
+			var tmp: int = perm[i]
+			perm[i] = perm[j]
+			perm[j] = tmp
+		_quota_perms.append(perm)
+
+
+func _quota_perm_for(c: Vector2i) -> PackedInt32Array:
+	var h: float = TerrainKernel.hash2(c.x, c.y, seed + 601)
+	var idx: int = mini(int(h * float(QUOTA_PERM_COUNT)), QUOTA_PERM_COUNT - 1)
+	return _quota_perms[idx] as PackedInt32Array
 
 
 func _compute_cull_planes() -> void:
@@ -734,9 +822,10 @@ func _cache_signature() -> String:
 	# 注意：不能用 world._generation_count —— 环带流式加载每次都会 +1，
 	# 但地形定义没变（_sample_h 缺环时回退解析高度，值一致）。用它会导致
 	# 每次移动都误判缓存过期，正是 P9 要修的“重新加载”问题。
-	return "%d|%s|%.4f|%d|%.1f|%.1f|%.1f|%.1f|%.1f|%d|%d|%d" % [
+	return "%d|%s|%.4f|%d|%.1f|%.1f|%.1f|%.1f|%.1f|%d|%d|%d|%d" % [
 		ws, wp, wv, seed, tile_size, radius, lod_near, lod_mid, lod_far,
-		int(preview_density * 100.0), int(use_l1_blade), decimation_mode]
+		int(preview_density * 100.0), int(use_l1_blade), decimation_mode,
+		int(quota_mode)]
 
 
 func _reset_cache() -> void:
@@ -1198,6 +1287,7 @@ func stats() -> Dictionary:
 		"busy": _busy,
 		"packed": [_tier_write[0], _tier_write[1], _tier_write[2], _tier_write[3]],
 		"build_ms": _last_ms,
+		"generation": _gen,
 		"cells": _build_cells.size(),
 		"frustum_culled": _frustum_culled,
 		"frustum_on": frustum_cull and _cull_enabled,
