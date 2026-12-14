@@ -133,6 +133,12 @@ var _cache_hits: int = 0
 var _cache_misses: int = 0
 var _slot_reuse: int = 0
 var _skipped_rebuilds: int = 0
+## S0/第 3 步：本轮释放的 cell/槽位数，以及上传积压量（dirty 队列长度）。
+var _freed_cells: int = 0
+var _freed_slots: int = 0
+## 释放原因拆分：tier 变了 / 整体离开视野（视锥或半径）。
+var _freed_tier: int = 0
+var _freed_out: int = 0
 
 # 高度/密度/生长格
 var _hg_n: int = 97
@@ -159,6 +165,24 @@ var _busy: bool = false
 var _last_ms: int = 0
 var _build_start_ms: int = 0
 var _grid_ms: int = 0
+# S0 归因：grid 的墙钟拆成 主线程准备(pre) + 线程池排队(queue) + 真正计算(cpu) + 检测延迟。
+# 只有 cpu 是算法成本；queue 说明被别的任务占住了池子。
+var _grid_pre_ms: int = 0
+var _grid_queue_ms: int = 0
+var _grid_cpu_ms: int = 0
+var _grid_submit_us: int = 0
+# S0：height / density 两个格各自的 cpu 与「新算点数 / 复用点数」。
+# 复用点数是 B2 边条复用的实际命中量；新算点数才是真正的成本来源。
+var _hg_cpu_ms: int = 0
+var _dg_cpu_ms: int = 0
+var _hg_new_pts: int = 0
+var _hg_reuse_pts: int = 0
+var _dg_new_pts: int = 0
+var _dg_reuse_pts: int = 0
+var _hg_fallback: int = 0
+## S0：本轮的环覆盖摘要（主线程写，worker 只读）。
+var _grid_rings: String = ""
+var _grid_world_ctr: Vector2 = Vector2.ZERO
 var _worker_ms: int = 0
 var _merge_ms: int = 0
 var _build_focus: Vector3 = Vector3.ZERO
@@ -211,6 +235,17 @@ func _reprepare_runtime() -> void:
 	_rt_rect = Rect2(origin, Vector2(pad * 2.0, pad * 2.0))
 	terrain_rect = _rt_rect
 	_grid_dirty = true
+	# S0：在主线程记录环覆盖摘要（worker 里读 Dictionary 会与主线程写冲突）。
+	_grid_rings = ""
+	_grid_world_ctr = Vector2.ZERO
+	if world != null and is_instance_valid(world):
+		_grid_world_ctr = Vector2(world.get("_center_committed"))
+		var dr: Dictionary = world.get("_depth_rings") if world.get("_depth_rings") != null else {}
+		for idx: int in dr.keys():
+			var src: Dictionary = dr[idx]
+			_grid_rings += "%d:%.0f@%.0f,%.0f " % [
+					idx, float(src.get("half", 0.0)),
+					float(src.get("cx", 0.0)), float(src.get("cz", 0.0))]
 	# 安全复用区：离新旧矩形边界至少一格 + 半 cell。区域内的 cell 双线性插值
 	# 用到的四个格点在新旧格里是同一世界点，打包结果可原样沿用。
 	_grid_safe_rect = Rect2()
@@ -385,6 +420,8 @@ func _sample_h(wx: float, wz: float) -> float:
 		var h: float = world.ring_height_at(wx, wz)
 		if not is_nan(h) and not is_inf(h):
 			return h
+		# 环还没加载到这里：回退到解析地形高度（贵）。S0 里要统计它。
+		_hg_fallback += 1
 		return world.ground_height(wx, wz)
 	if _himg == null:
 		return 0.5
@@ -423,6 +460,9 @@ func _prev_grid_ij(wx: float, wz: float) -> Vector2i:
 
 
 func _build_height_grid() -> void:
+	_hg_new_pts = 0
+	_hg_reuse_pts = 0
+	_hg_fallback = 0
 	var n: int = _hg_n if not runtime_mode else maxi(_grid_n, 2)
 	_hg_cur_n = n
 	var step_x: float = terrain_rect.size.x / float(n - 1)
@@ -437,8 +477,10 @@ func _build_height_grid() -> void:
 			if ij.x >= 0:
 				# 重叠区格点完全对齐：高度是纯函数，直接复用旧格。
 				_hg_data[(i + j * n) * 3] = _hg_prev[(ij.x + ij.y * _grid_prev_n) * 3]
+				_hg_reuse_pts += 1
 			else:
 				_hg_data[(i + j * n) * 3] = _sample_h(wx, wz)
+				_hg_new_pts += 1
 	var inv_dx: float = 1.0 / (2.0 * step_x)
 	var inv_dz: float = 1.0 / (2.0 * step_z)
 	var hgrad: float = 1.0 if runtime_mode else height_scale
@@ -507,13 +549,24 @@ func _sample_d(wx: float, wz: float) -> float:
 func _build_density_grid() -> void:
 	if not runtime_mode or world == null or not is_instance_valid(world):
 		return
+	_dg_new_pts = 0
+	_dg_reuse_pts = 0
 	var n: int = maxi(_grid_n, 2)
 	_rd_n = n
-	_rd_data.resize(n * n)
+	# 第 2 步：quota 模式下覆盖场通道已无消费者（位置数量改由 CoverageField 解析配额），
+	# 停建它可省掉每点一次 grass_cover_at（两次 value_noise）。
+	# 生长因子 _rg_data 仍要保留：_pack_points 用它算草高（P9 高度耦合）。
+	var want_cover: bool = not quota_mode
+	if want_cover:
+		_rd_data.resize(n * n)
+	else:
+		_rd_data = PackedFloat32Array()
 	_rg_data.resize(n * n)
 	var step_x: float = terrain_rect.size.x / float(n - 1)
 	var step_z: float = terrain_rect.size.y / float(n - 1)
-	var use_prev: bool = not _rd_prev.is_empty() and _grid_prev_n == n
+	# 复用判据必须挂在 _rg_prev 上：quota 模式下 _rd_data 为空，
+	# 若仍以 _rd_prev 判空会让边条复用永远失效（4255 点全量重算）。
+	var use_prev: bool = not _rg_prev.is_empty() and _grid_prev_n == n
 	for j in range(n):
 		var wz: float = terrain_rect.position.y + float(j) * step_z
 		for i in range(n):
@@ -528,19 +581,23 @@ func _build_density_grid() -> void:
 				copy_ok = not near_old and not near_new
 			if copy_ok:
 				var pi: int = ij.x + ij.y * _grid_prev_n
-				_rd_data[j * n + i] = _rd_prev[pi]
+				if want_cover:
+					_rd_data[j * n + i] = _rd_prev[pi]
 				_rg_data[j * n + i] = _rg_prev[pi]
+				_dg_reuse_pts += 1
 				continue
-			var cover: float = world.grass_cover_at(wx, wz)
 			if height_coupling:
 				var q: Vector3 = _grid_query(wx, wz)
 				var slope01: float = clampf(Vector2(q.y, q.z).length(), 0.0, 1.0)
 				var traits: Vector2 = world.grass_traits_at(wx, wz, _grid_world_y(q.x), slope01)
-				_rd_data[j * n + i] = clampf(cover * traits.x, 0.0, 1.0)
+				if want_cover:
+					_rd_data[j * n + i] = clampf(world.grass_cover_at(wx, wz) * traits.x, 0.0, 1.0)
 				_rg_data[j * n + i] = traits.y
 			else:
-				_rd_data[j * n + i] = cover
+				if want_cover:
+					_rd_data[j * n + i] = world.grass_cover_at(wx, wz)
 				_rg_data[j * n + i] = 1.0
+			_dg_new_pts += 1
 
 
 func _rt_sample(data: PackedFloat32Array, wx: float, wz: float) -> float:
@@ -562,6 +619,17 @@ func _rt_sample(data: PackedFloat32Array, wx: float, wz: float) -> float:
 
 
 func _rt_density(wx: float, wz: float) -> float:
+	# 第 2 步：quota 模式不再烘焙覆盖场格（无消费者）。此时按需解析求值，
+	# 公式必须与格里的完全一致（cover × 生长耦合 traits.x），否则拿它做基线的
+	# 验收工具会误判密度变化。慢，但不进主路径。
+	if _rd_data.is_empty() and runtime_mode and world != null and is_instance_valid(world):
+		var cover: float = world.grass_cover_at(wx, wz)
+		if not height_coupling:
+			return cover
+		var q: Vector3 = _grid_query(wx, wz) if not _hg_data.is_empty() else Vector3.ZERO
+		var slope01: float = clampf(Vector2(q.y, q.z).length(), 0.0, 1.0)
+		var traits: Vector2 = world.grass_traits_at(wx, wz, _grid_world_y(q.x), slope01)
+		return clampf(cover * traits.x, 0.0, 1.0)
 	return _rt_sample(_rd_data, wx, wz)
 
 
@@ -692,8 +760,27 @@ func _runtime_chunk_points_quota(c: Vector2i, tier: int, pc: Dictionary) -> Pack
 	var offset: int = int(TerrainKernel.hash2(c.x, c.y, seed + 602)
 			* float(MAX_PER_CELL)) % MAX_PER_CELL
 	var sets: Array = []
+	# 先算一遍完整的 tier0 序列，其余三档按 stride 直接从它拷贝。
+	# 位置只由 (cell,k) 决定，所以 stride 子集与逐个重算完全等价（顺序也一致），
+	# 但省掉 1/2+1/10+1/30 ≈ 63% 的位置 hash 与置换查表。
+	var base := PackedFloat32Array()
+	base.resize(n0 * 2)
+	for k in range(n0):
+		var slot: int = perm[(k + offset) % MAX_PER_CELL]
+		var gx: int = slot % QUOTA_GRID
+		var gz: int = slot / QUOTA_GRID
+		# 抖动只依赖 (cell,k)：同一株草在四档位置完全相同。
+		var h1: float = TerrainKernel.hash2(c.x * MAX_PER_CELL + k,
+				c.y * MAX_PER_CELL - k, seed + 501)
+		var h2: float = TerrainKernel.hash2(c.x * MAX_PER_CELL + k + 911,
+				c.y * MAX_PER_CELL - k - 577, seed + 502)
+		base[k * 2] = ox + (float(gx) + 0.15 + h1 * 0.7) * cell_m
+		base[k * 2 + 1] = oz + (float(gz) + 0.15 + h2 * 0.7) * cell_m
 	for t in range(TIER_COUNT):
 		var step: int = QUOTA_STEPS[t]
+		if step == 1:
+			sets.append(base)
+			continue
 		var cnt: int = ceili(float(n0) / float(step))
 		var buf := PackedFloat32Array()
 		buf.resize(cnt * 2)
@@ -702,17 +789,8 @@ func _runtime_chunk_points_quota(c: Vector2i, tier: int, pc: Dictionary) -> Pack
 			var k: int = idx * step
 			if k >= n0:
 				break
-			# 位置骨架：40×40 网格的第 k 个槽位（由 cell 级固定置换打散）。
-			var slot: int = perm[(k + offset) % MAX_PER_CELL]
-			var gx: int = slot % QUOTA_GRID
-			var gz: int = slot / QUOTA_GRID
-			# 抖动只依赖 (cell,k)：同一株草在四档位置完全相同。
-			var h1: float = TerrainKernel.hash2(c.x * MAX_PER_CELL + k,
-					c.y * MAX_PER_CELL - k, seed + 501)
-			var h2: float = TerrainKernel.hash2(c.x * MAX_PER_CELL + k + 911,
-					c.y * MAX_PER_CELL - k - 577, seed + 502)
-			buf[w] = ox + (float(gx) + 0.15 + h1 * 0.7) * cell_m
-			buf[w + 1] = oz + (float(gz) + 0.15 + h2 * 0.7) * cell_m
+			buf[w] = base[k * 2]
+			buf[w + 1] = base[k * 2 + 1]
 			w += 2
 		buf.resize(w)
 		sets.append(buf)
@@ -874,6 +952,12 @@ func _tier_for(cell: Vector2i) -> int:
 
 func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 	var t0: int = Time.get_ticks_msec()
+	# freed_* 是本轮量，必须每轮清零；hits/miss/reuse 仍保持累计语义
+	# （P9 回归用 stats() 的差值判命中率，清零会破坏它）。
+	_freed_cells = 0
+	_freed_slots = 0
+	_freed_tier = 0
+	_freed_out = 0
 	_center = c
 	_build_focus = focus
 	if runtime_mode:
@@ -905,7 +989,11 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 			_desired[cell] = tier
 	# 释放不再需要 / 换层的 cell 槽位（只标记脏，不整批清零）
 	for cell: Vector2i in _cell_slots.keys():
-		if not _desired.has(cell) or int(_desired[cell]) != int(_cell_slots[cell]["tier"]):
+		if not _desired.has(cell):
+			_freed_out += 1
+			_free_cell(cell)
+		elif int(_desired[cell]) != int(_cell_slots[cell]["tier"]):
+			_freed_tier += 1
 			_free_cell(cell)
 	# B1+B2：滑格时只丢弃边界带的打包/点集缓存。安全区内格点世界坐标未变，
 	# 旧 pack 可以原样复用；不再每次跨 64m 全量重打包 2000–4000 个 cell。
@@ -942,23 +1030,34 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 	_busy = true
 	_build_start_ms = t0
 	_grid_ms = 0
+	_grid_pre_ms = Time.get_ticks_msec() - t0
+	_grid_queue_ms = 0
+	_grid_cpu_ms = 0
 	_worker_ms = 0
 	_merge_ms = 0
 	if _grid_dirty:
 		_phase = 1
+		_grid_submit_us = Time.get_ticks_usec()
 		_grid_id = WorkerThreadPool.add_task(Callable(self, "_grid_thread"), true, "grass_grid")
 	else:
 		_launch_workers()
 
 
 func _grid_thread() -> void:
+	var enter_us: int = Time.get_ticks_usec()
+	_grid_queue_ms = (enter_us - _grid_submit_us) / 1000
 	if runtime_mode:
+		var h0: int = Time.get_ticks_usec()
 		_build_height_grid()
+		_hg_cpu_ms = (Time.get_ticks_usec() - h0) / 1000
+		var d0: int = Time.get_ticks_usec()
 		_build_density_grid()
+		_dg_cpu_ms = (Time.get_ticks_usec() - d0) / 1000
 		# 旧格已用完，释放峰值内存；下一轮滑格会重新快照。
 		_hg_prev = PackedFloat32Array()
 		_rd_prev = PackedFloat32Array()
 		_rg_prev = PackedFloat32Array()
+	_grid_cpu_ms = (Time.get_ticks_usec() - enter_us) / 1000
 	_grid_dirty = false
 
 
@@ -1075,6 +1174,8 @@ func _free_cell(cell: Vector2i) -> void:
 	if slot.is_empty():
 		return
 	var tier: int = int(slot["tier"])
+	_freed_cells += 1
+	_freed_slots += (slot["slots"] as PackedInt32Array).size()
 	for s: int in (slot["slots"] as PackedInt32Array):
 		var o: int = s * FLOATS_PER
 		var pack: PackedFloat32Array = _tier_pack[tier]
@@ -1231,7 +1332,18 @@ func _process(_delta: float) -> void:
 					" hits=", _cache_hits, " miss=", _cache_misses,
 					" reuse=", _slot_reuse, " ms=", _last_ms,
 					" grid=", _grid_ms, " worker=", _worker_ms,
-					" point=", pt_ms, " pack=", pk_ms, " merge=", _merge_ms)
+					" point=", pt_ms, " pack=", pk_ms, " merge=", _merge_ms,
+					" gridpre=", _grid_pre_ms, " gridq=", _grid_queue_ms,
+					" gridcpu=", _grid_cpu_ms,
+					" hg=", _hg_cpu_ms, " dg=", _dg_cpu_ms,
+					" hgnew=", _hg_new_pts, " hgreuse=", _hg_reuse_pts,
+					" dgnew=", _dg_new_pts, " dgreuse=", _dg_reuse_pts,
+					" hgfall=", _hg_fallback, " rings=[", _grid_rings, "]",
+					" wctr=", _grid_world_ctr,
+					" freed_cells=", _freed_cells, " freed_slots=", _freed_slots,
+					" (tier=", _freed_tier, " out=", _freed_out, ")",
+					" backlog=", _dirty_slots[0].size() + _dirty_slots[1].size()
+							+ _dirty_slots[2].size() + _dirty_slots[3].size())
 	_apply_budget(upload_budget_us)
 
 
@@ -1300,6 +1412,18 @@ func stats() -> Dictionary:
 		"workers": clampi(worker_count, 1, 16),
 		"grid_quant": grid_quant_cells,
 		"grid_dirty": _grid_dirty,
+		# S0 归因：grid 的四段（总/主线程准备/排队/计算）
+		"grid_ms": _grid_ms,
+		"grid_pre_ms": _grid_pre_ms,
+		"grid_queue_ms": _grid_queue_ms,
+		"grid_cpu_ms": _grid_cpu_ms,
+		"hg_cpu_ms": _hg_cpu_ms,
+		"dg_cpu_ms": _dg_cpu_ms,
+		"hg_new_pts": _hg_new_pts,
+		"hg_reuse_pts": _hg_reuse_pts,
+		"dg_new_pts": _dg_new_pts,
+		"dg_reuse_pts": _dg_reuse_pts,
+		"hg_fallback": _hg_fallback,
 		"height_coupling": height_coupling,
 		"dirty": [_dirty_slots[0].size(), _dirty_slots[1].size(),
 			_dirty_slots[2].size(), _dirty_slots[3].size()],

@@ -19,6 +19,7 @@ var _player
 var _scatter
 var _frame: int = 0
 var _started: bool = false
+var _placed: bool = false
 var _done: bool = false
 var _pos: Vector3 = Vector3.ZERO
 var _quota: bool = true
@@ -79,6 +80,15 @@ func _record() -> void:
 		"dep": int(st["dirty"][0]) + int(st["dirty"][1]) + int(st["dirty"][2]) + int(st["dirty"][3]),
 		"total": int(st["tiers"][0]) + int(st["tiers"][1]) + int(st["tiers"][2]) + int(st["tiers"][3]),
 		"tiers": st["tiers"], "frame": _frame,
+		# S0：grid 的 pre/queue/cpu 分解（只有 cpu 是算法成本）
+		"gpre": int(st.get("grid_pre_ms", 0)),
+		"gq": int(st.get("grid_queue_ms", 0)),
+		"gcpu": int(st.get("grid_cpu_ms", 0)),
+		"hg": int(st.get("hg_cpu_ms", 0)),
+		"dg": int(st.get("dg_cpu_ms", 0)),
+		"hgnew": int(st.get("hg_new_pts", 0)),
+		"dgnew": int(st.get("dg_new_pts", 0)),
+		"hgfall": int(st.get("hg_fallback", 0)),
 	})
 
 
@@ -102,12 +112,53 @@ func _finish() -> void:
 	var p95: int = _pct(walls, 0.95)
 	var wmax: int = int(walls[n - 1]) if n > 0 else 0
 	var wmin: int = int(walls[0]) if n > 0 else 0
+	# S0：只统计真正发生了 grid 的周期（跨 64m 块），否则 0 会把中位数拉平。
+	var gpre: Array = []
+	var gq: Array = []
+	var gcpu: Array = []
+	var gsum: int = 0
+	for c: Dictionary in _cycles:
+		if int(c["gcpu"]) <= 0 and int(c["gq"]) <= 0:
+			continue
+		gpre.append(float(c["gpre"]))
+		gq.append(float(c["gq"]))
+		gcpu.append(float(c["gcpu"]))
+		gsum += 1
+	gpre.sort()
+	gq.sort()
+	gcpu.sort()
 	var tier_mid: Array = []
 	if not _cycles.is_empty():
 		tier_mid = (_cycles[_cycles.size() / 2] as Dictionary)["tiers"]
 	print("WALL mode=%s cycles=%d run_s=%.1f wall_p50=%d wall_p95=%d wall_min=%d wall_max=%d point_p50_sum=%d pack_p50_sum=%d total_p50=%d tiers_mid=%s spawn=%s" % [
 		tag, n, float(RUN_MS) / 1000.0, p50, p95, wmin, wmax,
 		_pct(pts, 0.5), _pct(pks, 0.5), _pct(totals, 0.5), str(tier_mid), str(SPAWN)])
+	print("WALLGRID mode=%s events=%d pre_p50=%d queue_p50=%d cpu_p50=%d queue_p95=%d cpu_p95=%d queue_max=%d cpu_max=%d" % [
+		tag, gsum, _pct(gpre, 0.5), _pct(gq, 0.5), _pct(gcpu, 0.5),
+		_pct(gq, 0.95), _pct(gcpu, 0.95),
+		_pct(gq, 1.0), _pct(gcpu, 1.0)])
+	# 细分：height / density 各多少，以及新算点数（复用命中多少）。
+	var hgl: Array = []
+	var dgl: Array = []
+	var hn: Array = []
+	var dn: Array = []
+	var hf: Array = []
+	for c: Dictionary in _cycles:
+		if int(c["gcpu"]) <= 0:
+			continue
+		hgl.append(float(c["hg"]))
+		dgl.append(float(c["dg"]))
+		hn.append(float(c["hgnew"]))
+		dn.append(float(c["dgnew"]))
+		hf.append(float(c["hgfall"]))
+	hgl.sort()
+	dgl.sort()
+	hn.sort()
+	dn.sort()
+	hf.sort()
+	print("WALLGRID2 mode=%s hg_p50=%d dg_p50=%d hgnew_p50=%d dgnew_p50=%d hgfall_p50=%d hgfall_max=%d" % [
+		tag, _pct(hgl, 0.5), _pct(dgl, 0.5), _pct(hn, 0.5), _pct(dn, 0.5),
+		_pct(hf, 0.5), _pct(hf, 1.0)])
 	for c: Dictionary in _cycles:
 		print("WALLCYC mode=%s f=%d ms=%d point=%d pack=%d dep=%d total=%d tiers=%s" % [
 			tag, int(c["frame"]), int(c["ms"]), int(c["point"]), int(c["pack"]),
@@ -142,8 +193,12 @@ func _process(delta: float) -> bool:
 				return true
 		return false
 	if not _started:
-		if _frame == 1:
+		# 注意：不能用 _frame == 1 —— 首帧 scatter 还没取到会提前 return，
+		# 摆位就永远不会发生（曾导致角色从原点起跑、环停在旧出生点的假数据）。
+		if not _placed:
 			_place()
+			_placed = true
+			return false
 		if _frame < WARMUP_FRAMES or not _rings_ready() or bool(_scatter.get("_busy")) \
 				or int(_scatter.get("_total")) <= 0:
 			return false
