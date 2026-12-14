@@ -66,6 +66,23 @@ var _foot_miss_why: Dictionary = {}
 var _sig_changes: int = 0
 var _last_sig: String = ""
 var _after_merge: Array = []
+# 进格延迟：玩家脚下换成新 cell 的时刻 -> 该 cell tier0 补齐的时刻。
+# 这是「走进去多久才看到草」的人话口径，比埋点更贴近主观感受。
+var _foot_cell: Vector2i = Vector2i(99999, 99999)
+var _enter_ms: int = 0
+var _enter_half_done: bool = false
+var _enter_full_done: bool = false
+var _enter_lags: Array = []
+var _enter_half_lags: Array = []
+var _enter_miss: int = 0
+var _enter_miss_half: int = 0
+# 急件通道开销：每次跨格补脚下这一圈花了多少毫秒、补了几格
+var _near_ms_series: Array = []
+var _near_builds: Array = []
+var _near_fail_last: int = 0
+var _near_q: Array = []
+var _foot_in_near: int = 0
+var _near_center_gap: Array = []
 
 
 func _initialize() -> void:
@@ -125,6 +142,11 @@ func _cell_ready(cell: Vector2i, want_tier: int) -> bool:
 
 ## 该 cell 指定档位已上传的槽位比例；不在槽位表返回 -1。
 func _cell_ratio(cell: Vector2i, want_tier: int) -> float:
+	# 近景层（脚下那圈）有自己一套槽位，先问它
+	if want_tier <= 0:
+		var nr: float = float(_scatter.call("ready_ratio", cell))
+		if nr >= 0.0:
+			return nr
 	var slots: Dictionary = _scatter.get("_cell_slots")
 	if not slots.has(cell):
 		return -1.0
@@ -148,6 +170,8 @@ func _cell_ratio(cell: Vector2i, want_tier: int) -> float:
 
 
 func _cell_tier(cell: Vector2i) -> int:
+	if (_scatter.get("_near_slots") as Dictionary).has(cell):
+		return 0
 	var slots: Dictionary = _scatter.get("_cell_slots")
 	if not slots.has(cell):
 		return -2
@@ -225,7 +249,19 @@ func _finish() -> void:
 		any_lags.size(), miss_any, _pct(any_lags, 0.5), _pct(any_lags, 0.9), _pct(any_lags, 1.0)])
 	print("LAG_FOOT full_ready=%.1f%% missing=%d %s" % [
 		foot_pct, _foot_missing, hist_str])
+	# 人话口径：走进一格后，草多久出齐 / 多久出半量；没出齐就离开的记为 miss。
+	print("LAG_ENTER full n=%d miss=%d p50=%.3f p90=%.3f max=%.3f | half n=%d miss=%d p50=%.3f p90=%.3f" % [
+		_enter_lags.size(), _enter_miss, _pct(_enter_lags, 0.5), _pct(_enter_lags, 0.9),
+		_pct(_enter_lags, 1.0), _enter_half_lags.size(), _enter_miss_half,
+		_pct(_enter_half_lags, 0.5), _pct(_enter_half_lags, 0.9)])
 	print("LAG_MISSWHY %s" % str(_foot_miss_why))
+	print("LAG_FOOTNEAR in_near=%.1f%% centergap_p50=%.1f p95=%.1f max=%.1f cells" % [
+		100.0 * float(_foot_in_near) / maxf(float(_foot_frames), 1.0),
+		_pct(_near_center_gap, 0.5), _pct(_near_center_gap, 0.95), _pct(_near_center_gap, 1.0)])
+	print("LAG_NEAR steps=%d ms_p50=%.2f ms_p95=%.2f max=%.2f | built_p50=%.0f | q_p95=%.0f | fail=%d" % [
+		_near_ms_series.size(), _pct(_near_ms_series, 0.5), _pct(_near_ms_series, 0.95),
+		_pct(_near_ms_series, 1.0), _pct(_near_builds, 0.5), _pct(_near_q, 0.95),
+		_near_fail_last])
 	print("LAG_SIG changes=%d last=%s" % [_sig_changes, _last_sig])
 	print("LAG_STORE cells_pack=%d cells_slot=%d cache=%d cache_order=%d write=%s free=%s" % [
 		(_scatter.get("_cell_pack") as Dictionary).size(),
@@ -309,6 +345,10 @@ func _finish() -> void:
 		f.store_string("speed=%.1f run_s=%.1f travelled=%.1f rebuilds=%d foot_full_ready_pct=%.2f\n" % [
 			_speed, float(_run_ms) / 1000.0, _travelled, _rebuilds, foot_pct])
 		f.store_string("foot_hist %s\n" % hist_str)
+		f.store_string("enter_full n=%d miss=%d p50=%.3f p90=%.3f max=%.3f | half n=%d miss=%d p50=%.3f p90=%.3f\n" % [
+			_enter_lags.size(), _enter_miss, _pct(_enter_lags, 0.5), _pct(_enter_lags, 0.9),
+			_pct(_enter_lags, 1.0), _enter_half_lags.size(), _enter_miss_half,
+			_pct(_enter_half_lags, 0.5), _pct(_enter_half_lags, 0.9)])
 		f.store_string("ahead %s\n" % ahead_str)
 		f.store_string("hdr d_m cell_x cell_y t_pass half full any half_lag full_lag any_lag final_tier\n")
 		for r: Dictionary in detail:
@@ -463,14 +503,38 @@ func _process(_delta: float) -> bool:
 	_foot_frames += 1
 	var foot_cell: Vector2i = _cell_of(_pos.x, _pos.z)
 	var foot_ratio: float = _cell_ratio(foot_cell, 0)
+	# 进格口径：脚下换 cell 就重新计时；补齐（或半量）就记账。
+	if foot_cell != _foot_cell:
+		if _foot_cell.x != 99999:
+			if not _enter_full_done:
+				_enter_miss += 1
+			if not _enter_half_done:
+				_enter_miss_half += 1
+		_foot_cell = foot_cell
+		_enter_ms = now_ms
+		_enter_half_done = false
+		_enter_full_done = false
+	if not _enter_full_done and foot_ratio >= 0.999:
+		_enter_full_done = true
+		_enter_half_done = true
+		_enter_lags.append(float(now_ms - _enter_ms) / 1000.0)
+		_enter_half_lags.append(float(now_ms - _enter_ms) / 1000.0)
+	elif not _enter_half_done and foot_ratio >= 0.5:
+		_enter_half_done = true
+		_enter_half_lags.append(float(now_ms - _enter_ms) / 1000.0)
 	if foot_ratio >= 0.999:
 		_foot_ready_frames += 1
 		if _stopped_at >= 0.0 and _recover_ms < 0:
 			_recover_ms = int((t_now - _stopped_at) * 1000.0)
+	if (_scatter.get("_near_cells") as Dictionary).has(foot_cell):
+		_foot_in_near += 1
+	var nc: Vector2i = _scatter.get("_near_center")
+	_near_center_gap.append(float(maxi(absi(foot_cell.x - nc.x), absi(foot_cell.y - nc.y))))
 	var ft: int = _cell_tier(foot_cell)
 	_foot_tier_hist[ft] = int(_foot_tier_hist.get(ft, 0)) + 1
 	if ft == -2:
 		_foot_missing += 1
+
 		# 三路定位：这一轮的 _build_cells 里有没有它 / 有没有对应 pack / 槽位够不够
 		var key: String = "unknown"
 		if not (_scatter.get("_build_cells") as Array).has(foot_cell):
@@ -503,6 +567,12 @@ func _process(_delta: float) -> bool:
 	if _frame % 60 == 0:
 		_build_cells_last = (_scatter.get("_build_cells") as Array).size()
 		_culled_last = int(_scatter.get("_frustum_culled"))
+	var nms: float = float(_scatter.get("_near_ms"))
+	if nms > 0.0:
+		_near_ms_series.append(nms)
+		_near_builds.append(float(_scatter.get("_near_built")))
+		_near_q.append(float(_scatter.stats().get("near_urgent", 0)))
+	_near_fail_last = int(_scatter.get("_near_fail"))
 	if _frame % 6 == 0:
 		for e: Array in _ahead_frames:
 			var ad: float = float(e[0])
