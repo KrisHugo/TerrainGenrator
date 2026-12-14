@@ -66,6 +66,13 @@ const QUOTA_PERM_COUNT: int = 4
 ## 每帧给「整块 buffer 提交」的时间预算（µs）。一次提交是一整档的 memcpy，
 ## 所以这里不是「搬多少株」的上限，而是「这一帧最多提交几档」的闸门。
 @export var flush_budget_us: int = 6000
+## 每帧给「重建收尾合并」的时间预算（µs）。合并要逐格分配槽位 + 把 pack 转置写进
+## 整块缓冲，一轮 55k 株本来一次吃掉 120~160ms（每 0.5s 卡一下）。拆成每帧 4ms
+## 之后，同样的活摊到二三十帧里做完，画面不再定住。
+@export var merge_budget_us: int = 4000
+## 每帧给「归还槽位」的时间预算（µs）。42m/s 一轮要还 5.5 万株、纯清零约 30~40ms，
+## 分帧做（藏在等网格线程的空档里），一次不超过这个数就不掉帧。
+@export var release_budget_us: int = 3000
 
 # 剔除
 @export var frustum_cull: bool = true
@@ -215,7 +222,7 @@ var _worker_point_ms: Array[int] = []
 var _worker_pack_ms: Array[int] = []
 var _group_id: int = -1
 var _grid_id: int = -1
-var _phase: int = 0   # 0 idle / 1 grid / 2 worker group
+var _phase: int = 0   # 0 idle / 1 网格+归还 / 2 worker group / 3 合并（逐帧落位）
 var _gen: int = 0
 var _total: int = 0
 var _busy: bool = false
@@ -225,6 +232,8 @@ var _grid_ms: int = 0
 # S0 归因：grid 的墙钟拆成 主线程准备(pre) + 线程池排队(queue) + 真正计算(cpu) + 检测延迟。
 # 只有 cpu 是算法成本；queue 说明被别的任务占住了池子。
 var _grid_pre_ms: int = 0
+## gridpre 的主线程分段（rep/span/free/cflt/work/evict，单位 ms）
+var _grid_pre_split: String = ""
 var _grid_queue_ms: int = 0
 var _grid_cpu_ms: int = 0
 var _grid_submit_us: int = 0
@@ -242,6 +251,25 @@ var _grid_rings: String = ""
 var _grid_world_ctr: Vector2 = Vector2.ZERO
 var _worker_ms: int = 0
 var _merge_ms: int = 0
+# 合并拆帧（phase 3）：队列、游标、累计值。完成一次才整体对外生效（_total/可见数）。
+var _merge_queue: Array[Vector2i] = []
+var _merge_i: int = 0
+var _merge_total: int = 0
+var _merge_frames: int = 0
+var _merge_us: int = 0
+var _prune_keys: Array = []
+var _prune_i: int = 0
+# 归还槽位也拆帧（phase 1 里藏在等网格线程的空档）
+var _release_cells: Array[Vector2i] = []
+var _release_i: int = 0
+var _release_us: int = 0
+## gridpre 的分段（ms）：主线程哪一段在吃时间
+var _pre_rep_ms: int = 0
+var _pre_span_ms: int = 0
+var _pre_rlist_ms: int = 0
+var _pre_cflt_ms: int = 0
+var _pre_evict_ms: int = 0
+var _pre_work_ms: int = 0
 var _build_focus: Vector3 = Vector3.ZERO
 var _cull_fwd: Vector3 = Vector3.FORWARD
 var _last_cull_fwd: Vector3 = Vector3.FORWARD
@@ -1055,7 +1083,15 @@ func _tier_for(cell: Vector2i) -> int:
 
 
 func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
+	# 外部（验证工具 / 桥接层）可能在一轮还没收尾时就直接调进来。
+	# 直接覆盖 _group_id 会让旧任务永远没人 wait（实测退出时报 GroupE 泄漏），
+	# 所以先把上一轮跑完再开新的。
+	if _busy:
+		_drain_rebuild()
 	var t0: int = Time.get_ticks_msec()
+	# gridpre 是主线程同步开销，占满一次重建的 100~140ms（42m/s 实测），
+	# 下面按段打点，别猜。
+	var tp0: int = Time.get_ticks_usec()
 	# freed_* 是本轮量，必须每轮清零；hits/miss/reuse 仍保持累计语义
 	# （P9 回归用 stats() 的差值判命中率，清零会破坏它）。
 	_freed_cells = 0
@@ -1075,6 +1111,7 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 	_last_cull_fwd = (-cam.global_transform.basis.z).normalized() if cam != null else Vector3.FORWARD
 	_frustum_culled = 0
 	_build_cells.clear()
+	var t_rep: int = Time.get_ticks_usec()
 	var span: int = ceili(radius / tile_size)
 	for z in range(-span, span + 1):
 		for x in range(-span, span + 1):
@@ -1094,7 +1131,11 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 				continue
 			_build_cells.append(cell)
 			_desired[cell] = tier
-	# 释放不再需要 / 换层的 cell 槽位（只标记脏，不整批清零）
+	var t_span: int = Time.get_ticks_usec()
+	# 归还槽位不在这里一次做完：清零是 2.3µs/株，42m/s 一轮要还 5.5 万株 = 130ms
+	# 主线程卡顿（就是 gridpre 里最大那段）。这里只记「哪些格该还」，
+	# 真正清零摊到后面几帧（_release_step），正好藏在等网格线程的空档里。
+	_release_cells.clear()
 	for cell: Vector2i in _cell_slots.keys():
 		# 急件托管的格一律不许整轮动：整轮的中心可能落后好几格，
 		# 它算出来的「出视野/该降档」对脚下这一圈是错的。
@@ -1102,13 +1143,15 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 			continue
 		if not _desired.has(cell):
 			_freed_out += 1
-			_free_cell(cell)
+			_release_cells.append(cell)
 		elif int(_desired[cell]) != int(_cell_slots[cell]["tier"]):
 			_freed_tier += 1
-			_free_cell(cell)
+			_release_cells.append(cell)
+	_release_i = 0
 	# B1+B2：滑格时只丢弃边界带的打包/点集缓存。安全区内格点世界坐标未变，
 	# 旧 pack 可以原样复用；不再每次跨 64m 全量重打包 2000–4000 个 cell。
 	# 重建 _cache_order（不再对每个 cell 调 erase —— 那是 O(n²)，滑格帧白花几十毫秒）。
+	var t_rlist: int = Time.get_ticks_usec()
 	if _grid_dirty:
 		var alive: Array[Vector2i] = []
 		var keep: Dictionary = {}
@@ -1125,7 +1168,91 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 		for cell: Vector2i in _cell_pack.keys():
 			if not keep.has(cell):
 				_cell_pack.erase(cell)
-	# 识别命中缓存的 cell，剩余进 worker
+	# 容量淘汰：只丢「这一轮已经不在视野里」的格，按先进先出。
+	# 旧实现无差别 pop_front，连正在看着的格也丢；42m/s 时每轮要白重算
+	# 两三百个格的点集与打包，重建从 200ms 涨到 700ms（实测），越跑越卡。
+	var t_cflt: int = Time.get_ticks_usec()
+	if _cache_order.size() > cache_max_cells:
+		var want_drop: int = _cache_order.size() - cache_max_cells
+		var alive: Array[Vector2i] = []
+		for cell: Vector2i in _cache_order:
+			if want_drop > 0 and not _desired.has(cell):
+				_cache.erase(cell)
+				_cell_pack.erase(cell)
+				want_drop -= 1
+			else:
+				alive.append(cell)
+		_cache_order = alive
+	var t_evict: int = Time.get_ticks_usec()
+	_busy = true
+	_build_start_ms = t0
+	_grid_ms = 0
+	_grid_pre_ms = Time.get_ticks_msec() - t0
+	_pre_rep_ms = (t_rep - tp0) / 1000
+	_pre_span_ms = (t_span - t_rep) / 1000
+	_pre_rlist_ms = (t_rlist - t_span) / 1000
+	_pre_cflt_ms = (t_cflt - t_rlist) / 1000
+	_pre_evict_ms = (t_evict - t_cflt) / 1000
+	_grid_pre_split = ""
+	_grid_queue_ms = 0
+	_grid_cpu_ms = 0
+	_worker_ms = 0
+	_merge_ms = 0
+	_release_us = 0
+	# 阶段 1 = 等网格线程 + 分帧归还槽位；两件事都完了才派 worker。
+	_phase = 1
+	_grid_id = -1
+	if _grid_dirty:
+		_grid_submit_us = Time.get_ticks_usec()
+		_grid_id = WorkerThreadPool.add_task(Callable(self, "_grid_thread"), true, "grass_grid")
+
+
+## 把「进行中的一轮」同步跑到收尾（只在外部强制重建时用，正常帧不会走这里）。
+## 分帧的原意是别卡主线程；这条路是调用方自己要「立刻重来」，那就一次做完。
+func _drain_rebuild() -> void:
+	var guard: int = 0
+	while _busy and guard < 16:
+		guard += 1
+		if _phase == 1:
+			if _grid_id >= 0:
+				WorkerThreadPool.wait_for_task_completion(_grid_id)
+				_grid_ms = Time.get_ticks_msec() - _build_start_ms
+				_grid_id = -1
+			_release_step(0)
+			_after_release()
+		elif _phase == 2:
+			WorkerThreadPool.wait_for_group_task_completion(_group_id)
+			_worker_ms = Time.get_ticks_msec() - _build_start_ms - _grid_ms
+			_merge_begin()
+		elif _phase == 3:
+			_merge_step(0)
+		else:
+			break
+	_busy = false
+	_phase = 0
+
+
+## 归还槽位的一步：在预算内清零 + 入自由栈。返回是否已还完。
+## 放在等网格线程的空档里做，所以不额外增加一轮重建的墙钟时间。
+func _release_step(budget_us: int) -> bool:
+	if _release_i >= _release_cells.size():
+		return true
+	var t0: int = Time.get_ticks_usec()
+	var budget: int = budget_us if budget_us > 0 else (1 << 30)
+	while _release_i < _release_cells.size():
+		if Time.get_ticks_usec() - t0 >= budget:
+			_release_us += Time.get_ticks_usec() - t0
+			return false
+		_free_cell(_release_cells[_release_i])
+		_release_i += 1
+	_release_us += Time.get_ticks_usec() - t0
+	return true
+
+
+## 归还完 + 网格线程到齐之后：算出这轮要重算哪些格，再派给 worker。
+## 必须在归还之后 —— 判断「命中缓存」看的是归还后的 _cell_slots。
+func _after_release() -> void:
+	var tw: int = Time.get_ticks_usec()
 	_work_items.clear()
 	_gen += 1
 	for cell: Vector2i in _build_cells:
@@ -1140,34 +1267,11 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 		else:
 			_cache_misses += 1
 			_work_items.append(cell)
-	# 容量淘汰：只丢「这一轮已经不在视野里」的格，按先进先出。
-	# 旧实现无差别 pop_front，连正在看着的格也丢；42m/s 时每轮要白重算
-	# 两三百个格的点集与打包，重建从 200ms 涨到 700ms（实测），越跑越卡。
-	if _cache_order.size() > cache_max_cells:
-		var want_drop: int = _cache_order.size() - cache_max_cells
-		var alive: Array[Vector2i] = []
-		for cell: Vector2i in _cache_order:
-			if want_drop > 0 and not _desired.has(cell):
-				_cache.erase(cell)
-				_cell_pack.erase(cell)
-				want_drop -= 1
-			else:
-				alive.append(cell)
-		_cache_order = alive
-	_busy = true
-	_build_start_ms = t0
-	_grid_ms = 0
-	_grid_pre_ms = Time.get_ticks_msec() - t0
-	_grid_queue_ms = 0
-	_grid_cpu_ms = 0
-	_worker_ms = 0
-	_merge_ms = 0
-	if _grid_dirty:
-		_phase = 1
-		_grid_submit_us = Time.get_ticks_usec()
-		_grid_id = WorkerThreadPool.add_task(Callable(self, "_grid_thread"), true, "grass_grid")
-	else:
-		_launch_workers()
+	_pre_work_ms = (Time.get_ticks_usec() - tw) / 1000
+	_grid_pre_split = "rep=%d span=%d rel=%d cflt=%d evict=%d work=%d release=%.1f" % [
+		_pre_rep_ms, _pre_span_ms, _pre_rlist_ms, _pre_cflt_ms, _pre_evict_ms,
+		_pre_work_ms, float(_release_us) / 1000.0]
+	_launch_workers()
 
 
 func _grid_thread() -> void:
@@ -1318,15 +1422,6 @@ func _write_slot(tier: int, slot: int, pack: PackedFloat32Array, src: int) -> vo
 	_tier_dirty[tier] = true
 
 
-## 清空一个槽位：12 个基向量位全零 = 零基（退化三角形），不参与渲染。
-func _zero_slot(tier: int, slot: int) -> void:
-	var buf: PackedFloat32Array = _tier_buf[tier]
-	var dst: int = slot * FLOATS_PER
-	for f in range(12):
-		buf[dst + f] = 0.0
-	_tier_dirty[tier] = true
-
-
 ## 容量不够就按 1.6 倍长（封顶 _caps[t]）。注意改 instance_count 会让驱动重分配
 ## 整块实例缓冲，所以标记脏、本帧整块重传一次，不能只补新增的那几行。
 func _grow_tier(tier: int, need: int) -> void:
@@ -1342,16 +1437,36 @@ func _grow_tier(tier: int, need: int) -> void:
 	_tier_dirty[tier] = true
 
 
+## 归还一格的槽位：一轮批量清零 + 一次 append_array。
+## 旧版是「每株调一次 _zero_slot()、每株往自由栈 append 一次」，实测 2.3µs/株；
+## 42m/s 时一轮要还 5.5 万株 = 130ms 主线程卡顿（就是 gridpre 里最大的那段）。
 func _free_cell(cell: Vector2i) -> void:
 	var slot: Dictionary = _cell_slots.get(cell, {})
 	if slot.is_empty():
 		return
 	var tier: int = int(slot["tier"])
+	var slots: PackedInt32Array = slot["slots"]
 	_freed_cells += 1
-	_freed_slots += (slot["slots"] as PackedInt32Array).size()
-	for s: int in (slot["slots"] as PackedInt32Array):
-		_zero_slot(tier, s)
-		_free_slots[tier].append(s)
+	_freed_slots += slots.size()
+	var buf: PackedFloat32Array = _tier_buf[tier]
+	for i in range(slots.size()):
+		var o: int = slots[i] * FLOATS_PER
+		# 基向量全零 = 退化三角形，不参与渲染（仍是原有的「空槽位」约定）
+		buf[o] = 0.0
+		buf[o + 1] = 0.0
+		buf[o + 2] = 0.0
+		buf[o + 3] = 0.0
+		buf[o + 4] = 0.0
+		buf[o + 5] = 0.0
+		buf[o + 6] = 0.0
+		buf[o + 7] = 0.0
+		buf[o + 8] = 0.0
+		buf[o + 9] = 0.0
+		buf[o + 10] = 0.0
+		buf[o + 11] = 0.0
+	if not slots.is_empty():
+		_tier_dirty[tier] = true
+	_free_slots[tier].append_array(slots)
 	_cell_slots.erase(cell)
 
 
@@ -1373,7 +1488,9 @@ func _alloc_slots(tier: int, count: int) -> PackedInt32Array:
 	return out
 
 
-func _merge_workers() -> void:
+## 合并第一步：把 worker 产物收进来，排好「之后每帧逐格写」的队列。
+## 收产物只是搬数组引用，很轻；真正的钱花在逐格分配槽位 + 转置写缓冲上（下面 _merge_step）。
+func _merge_begin() -> void:
 	for wi in range(_worker_out.size()):
 		var out: Array = _worker_out[wi]
 		for rec: Array in out:
@@ -1388,50 +1505,135 @@ func _merge_workers() -> void:
 				if not _cache.has(cell):
 					_cache_order.append(cell)
 				_cache[cell] = pc[cell]
-	# 为目标 cell 分配槽位并写缓冲
-	_total = 0
+	# 按档分桶：先写清晰档、再远档，视觉上是「由近到远一格格亮起来」。
+	# 桶内保持 row-major 扫描序，不做排序 —— 排序本身也是主线程开销。
+	var q0: Array[Vector2i] = []
+	var q1: Array[Vector2i] = []
+	var q2: Array[Vector2i] = []
+	var q3: Array[Vector2i] = []
+	_merge_total = 0
 	for cell: Vector2i in _build_cells:
 		var tier: int = int(_desired[cell])
 		var slot: Dictionary = _cell_slots.get(cell, {})
 		if not slot.is_empty() and int(slot["tier"]) == tier:
-			_total += (slot["slots"] as PackedInt32Array).size()
+			_merge_total += (slot["slots"] as PackedInt32Array).size()
 			continue
-		# 急件在 worker 跑动期间可能已经把这一格升成清晰档：别拿本轮旧快照把它降回去，
-		# 否则会「升档→降档→再升档」反复搬运。
-		if _near_cells.has(cell) and not slot.is_empty() and int(slot["tier"]) == 0:
-			_total += (slot["slots"] as PackedInt32Array).size()
+		match tier:
+			0: q0.append(cell)
+			1: q1.append(cell)
+			2: q2.append(cell)
+			_: q3.append(cell)
+	_merge_queue.clear()
+	_merge_queue.append_array(q0)
+	_merge_queue.append_array(q1)
+	_merge_queue.append_array(q2)
+	_merge_queue.append_array(q3)
+	_merge_i = 0
+	_prune_keys = _cell_pack.keys()
+	_prune_i = 0
+	_merge_frames = 0
+	_merge_us = 0
+	_phase = 3
+
+
+## 合并一步：在 budget_us 内逐格落位，再顺手做缓存淘汰，然后返回是否已收尾。
+## 整格为单位落位：_cell_slots 里不会出现「分配了一半」的中间态。
+func _merge_step(budget_us: int) -> bool:
+	var t0: int = Time.get_ticks_usec()
+	# budget<=0 = 不分帧（一次合完，留着做 A/B 对照）
+	var budget: int = budget_us if budget_us > 0 else (1 << 30)
+	while _merge_i < _merge_queue.size():
+		if Time.get_ticks_usec() - t0 >= budget:
+			break
+		_merge_one(_merge_queue[_merge_i])
+		_merge_i += 1
+	while _prune_i < _prune_keys.size():
+		if Time.get_ticks_usec() - t0 >= budget:
+			break
+		var old: Vector2i = _prune_keys[_prune_i]
+		_prune_i += 1
+		# 只是被视锥剔掉、但仍在半径内的格不能丢：下一轮多半又进来了，
+		# 丢了就得整套重新生成（点集 + 打包），那是 42m/s 下最大的白工来源。
+		if _desired.has(old):
 			continue
-		# 档位在本轮期间被改过（急件插队）：旧槽位必须先归还，
-		# 否则 _cell_slots 被覆盖后那些槽位既没实例也没人回收。
-		if not slot.is_empty():
-			_free_cell(cell)
-		var by_tier: Dictionary = _cell_pack.get(cell, {})
-		if not by_tier.has(tier):
+		if _gap_to(old, _center) <= radius:
 			continue
-		var pack: PackedFloat32Array = by_tier[tier]
-		var n: int = pack.size() / FLOATS_PER
-		var slots: PackedInt32Array = _alloc_slots(tier, n)
-		if slots.size() < n:
-			continue
-		_cell_slots[cell] = {"tier": tier, "slots": slots}
-		_total += n
-		for k in range(n):
-			_write_slot(tier, slots[k], pack, k * FLOATS_PER)
-	# 清掉不在视野内的 cell 缓存（保留槽位表待复用）。
-	# 只是被视锥剔掉、但仍在半径内的格不能丢：下一轮多半又进来了，
-	# 丢了就得整套重新生成（点集 + 打包），那是 42m/s 下最大的白工来源。
-	for cell: Vector2i in _cell_pack.keys():
-		if _desired.has(cell):
-			continue
-		if _gap_to(cell, _center) <= radius:
-			continue
-		_cell_pack.erase(cell)
+		_cell_pack.erase(old)
+	_merge_us += Time.get_ticks_usec() - t0
+	_merge_frames += 1
+	if _merge_i < _merge_queue.size() or _prune_i < _prune_keys.size():
+		return false
+	_merge_finish()
+	return true
+
+
+## 一格落位：归还旧槽位 → 分配新槽位 → 整格写进缓冲。
+func _merge_one(cell: Vector2i) -> void:
+	var tier: int = int(_desired.get(cell, -1))
+	if tier < 0:
+		return
+	var slot: Dictionary = _cell_slots.get(cell, {})
+	# 急件在 worker 跑动期间可能已经把这一格升成清晰档：别拿本轮旧快照把它降回去，
+	# 否则会「升档→降档→再升档」反复搬运。
+	if _near_cells.has(cell) and not slot.is_empty() and int(slot["tier"]) == 0:
+		_merge_total += (slot["slots"] as PackedInt32Array).size()
+		return
+	# 档位在本轮期间被改过（急件插队）：旧槽位必须先归还，
+	# 否则 _cell_slots 被覆盖后那些槽位既没实例也没人回收。
+	if not slot.is_empty():
+		_free_cell(cell)
+	var by_tier: Dictionary = _cell_pack.get(cell, {})
+	if not by_tier.has(tier):
+		return
+	var pack: PackedFloat32Array = by_tier[tier]
+	var n: int = pack.size() / FLOATS_PER
+	var slots: PackedInt32Array = _alloc_slots(tier, n)
+	if slots.size() < n:
+		return
+	_cell_slots[cell] = {"tier": tier, "slots": slots}
+	_merge_total += n
+	for k in range(n):
+		_write_slot(tier, slots[k], pack, k * FLOATS_PER)
+
+
+## 收尾：一次整体生效（总株数、可见实例数），并打印本轮重建日志。
+func _merge_finish() -> void:
 	_desired.clear()
+	_merge_queue.clear()
+	_prune_keys = []
+	_total = _merge_total
 	for t in range(TIER_COUNT):
 		_mm[t].visible_instance_count = _tier_write[t]
 	_phase = 0
 	_busy = false
+	_merge_ms = int(_merge_us / 1000)
 	_last_ms = Time.get_ticks_msec() - _build_start_ms
+	var pt_ms: int = 0
+	var pk_ms: int = 0
+	for ms: int in _worker_point_ms:
+		pt_ms += ms
+	for ms: int in _worker_pack_ms:
+		pk_ms += ms
+	print("GRASS rebuild done cells=", _build_cells.size(), " total=", _total,
+			" tiers=", str([_tier_write[0], _tier_write[1],
+					_tier_write[2], _tier_write[3]]),
+			" hits=", _cache_hits, " miss=", _cache_misses,
+			" reuse=", _slot_reuse, " ms=", _last_ms,
+			" grid=", _grid_ms, " worker=", _worker_ms,
+			" point=", pt_ms, " pack=", pk_ms, " merge=", _merge_ms,
+			" mergeframes=", _merge_frames,
+			" gridpre=", _grid_pre_ms, " presplit=[", _grid_pre_split, "]", " gridq=", _grid_queue_ms,
+			" gridcpu=", _grid_cpu_ms,
+			" hg=", _hg_cpu_ms, " dg=", _dg_cpu_ms,
+			" hgnew=", _hg_new_pts, " hgreuse=", _hg_reuse_pts,
+			" dgnew=", _dg_new_pts, " dgreuse=", _dg_reuse_pts,
+			" hgfall=", _hg_fallback, " rings=[", _grid_rings, "]",
+			" wctr=", _grid_world_ctr,
+			" freed_cells=", _freed_cells, " freed_slots=", _freed_slots,
+			" (tier=", _freed_tier, " out=", _freed_out, ")",
+			" near=", _near_cells.size(), " nearnew=", _near_built,
+			" nearms=", "%.1f" % _near_ms, " nrapp=", _near_applied, " nrtask=", "%.1f" % _near_task_ms, " nrwrite=", _near_write, " nrfree=", _near_free.size(), " nrpend=", _near_pending.size(), " nrflush=", "%.2f" % (float(_near_flush_us) / 1000.0),
+			" cap=", str(_tier_cap), " flush=", "%.2f" % (float(_flush_us) / 1000.0))
 
 
 ## 整块提交：每档每帧最多一次 `buffer =`，本质是一次 memcpy + 一次 AABB 更新。
@@ -1439,6 +1641,12 @@ func _merge_workers() -> void:
 ## tier0 先走（脚下清晰草），预算用尽就留到下一帧，反正一帧最多四块。
 func _flush_tiers() -> void:
 	if flush_budget_us <= 0:
+		return
+	# 合并期间不提交：整块提交的代价按「档容量」算（tier1 约 6MB 一次），
+	# 逐帧提交等于每帧重传几份满档缓冲，比原来一次合完再传贵得多。
+	# 画面也不吃亏：缓冲没提交时显卡上还是上一轮的数据，草不会消失。
+	# 合并收尾那帧 _phase 已经回到 0，这里自然就提交一次。
+	if _phase == 3 or _phase == 1:
 		return
 	var t0: int = Time.get_ticks_usec()
 	for tier in range(TIER_COUNT):
@@ -1748,41 +1956,24 @@ func _process(_delta: float) -> void:
 	for mat: ShaderMaterial in _mats:
 		mat.set_shader_parameter("cam_pos", focus)
 	if _busy:
-		if _phase == 1 and WorkerThreadPool.is_task_completed(_grid_id):
-			WorkerThreadPool.wait_for_task_completion(_grid_id)
-			_grid_ms = Time.get_ticks_msec() - _build_start_ms
-			_launch_workers()
+		if _phase == 1:
+			# 等网格线程的同时分帧归还槽位，两件都完了才派 worker。
+			var grid_done: bool = _grid_id < 0 or WorkerThreadPool.is_task_completed(_grid_id)
+			var rel_done: bool = _release_step(release_budget_us)
+			if grid_done and rel_done:
+				if _grid_id >= 0:
+					WorkerThreadPool.wait_for_task_completion(_grid_id)
+					_grid_ms = Time.get_ticks_msec() - _build_start_ms
+					_grid_id = -1
+				_after_release()
 		elif _phase == 2 and WorkerThreadPool.is_group_task_completed(_group_id):
 			WorkerThreadPool.wait_for_group_task_completion(_group_id)
 			_worker_ms = Time.get_ticks_msec() - _build_start_ms - _grid_ms
-			var merge_t0: int = Time.get_ticks_msec()
-			_merge_workers()
-			_merge_ms = Time.get_ticks_msec() - merge_t0
-			var pt_ms: int = 0
-			var pk_ms: int = 0
-			for ms: int in _worker_point_ms:
-				pt_ms += ms
-			for ms: int in _worker_pack_ms:
-				pk_ms += ms
-			print("GRASS rebuild done cells=", _build_cells.size(), " total=", _total,
-					" tiers=", str([_tier_write[0], _tier_write[1],
-							_tier_write[2], _tier_write[3]]),
-					" hits=", _cache_hits, " miss=", _cache_misses,
-					" reuse=", _slot_reuse, " ms=", _last_ms,
-					" grid=", _grid_ms, " worker=", _worker_ms,
-					" point=", pt_ms, " pack=", pk_ms, " merge=", _merge_ms,
-					" gridpre=", _grid_pre_ms, " gridq=", _grid_queue_ms,
-					" gridcpu=", _grid_cpu_ms,
-					" hg=", _hg_cpu_ms, " dg=", _dg_cpu_ms,
-					" hgnew=", _hg_new_pts, " hgreuse=", _hg_reuse_pts,
-					" dgnew=", _dg_new_pts, " dgreuse=", _dg_reuse_pts,
-					" hgfall=", _hg_fallback, " rings=[", _grid_rings, "]",
-					" wctr=", _grid_world_ctr,
-					" freed_cells=", _freed_cells, " freed_slots=", _freed_slots,
-					" (tier=", _freed_tier, " out=", _freed_out, ")",
-					" near=", _near_cells.size(), " nearnew=", _near_built,
-					" nearms=", "%.1f" % _near_ms, " nrapp=", _near_applied, " nrtask=", "%.1f" % _near_task_ms, " nrwrite=", _near_write, " nrfree=", _near_free.size(), " nrpend=", _near_pending.size(), " nrflush=", "%.2f" % (float(_near_flush_us) / 1000.0),
-					" cap=", str(_tier_cap), " flush=", "%.2f" % (float(_flush_us) / 1000.0))
+			# 收产物 + 起合并队列，然后当帧就先合一步，别白等一帧
+			_merge_begin()
+			_merge_step(merge_budget_us)
+		elif _phase == 3:
+			_merge_step(merge_budget_us)
 	_near_collect()
 	_near_verify()
 	_near_flush()
@@ -1876,6 +2067,10 @@ func stats() -> Dictionary:
 		"tiers": [_mm[0].visible_instance_count, _mm[1].visible_instance_count,
 			_mm[2].visible_instance_count, _mm[3].visible_instance_count],
 		"busy": _busy,
+		# 0 idle / 1 网格+归还 / 2 worker / 3 合并（分帧落位）
+		"phase": _phase,
+		"merge_frames": _merge_frames,
+		"merge_ms": _merge_ms,
 		"packed": [_tier_write[0], _tier_write[1], _tier_write[2], _tier_write[3]],
 		"build_ms": _last_ms,
 		"generation": _gen,

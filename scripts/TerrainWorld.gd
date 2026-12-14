@@ -273,10 +273,32 @@ func _cancel_pending_jobs() -> void:
 
 
 func _exit_tree() -> void:
+	# 必须先把自己名下的后台任务收干净：节点 free 掉之后线程池里的任务还在跑，
+	# 下一次调自身方法就会踩到已释放的脚本实例 —— 日志里那串
+	# `Bad address index` / `Nonexistent function '_decor_density' in base
+	# 'previously freed'` 就是退出时装饰线程还在算草地密度。
+	_wait_owned_tasks()
 	_cancel_pending_jobs()
 	_retire_old_rings()
 	# 本地 RenderingDevice 与 shader/pipeline 由世界持有，退出时释放。
 	TerrainGPUBaker.shutdown()
+
+
+## 等本节点提交的所有线程池任务结束。只等待「还没被 wait 过」的 id：
+## 每个任务收尾时都会把自己那个字段置 -1，所以这里不会重复 wait。
+func _wait_owned_tasks() -> void:
+	if _decor_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_decor_task)
+		_decor_task = -1
+		_decor_busy = false
+	if _field_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_field_task)
+		_field_task = -1
+	for r: Dictionary in _rings:
+		var t: int = int(r.get("task", -1))
+		if t >= 0:
+			WorkerThreadPool.wait_for_task_completion(t)
+			r["task"] = -1
 
 
 const DEPTH_TEX_SIZE: int = 96
@@ -840,6 +862,9 @@ func _poll_decor_result() -> void:
 	if not WorkerThreadPool.is_task_completed(_decor_task):
 		return
 	WorkerThreadPool.wait_for_task_completion(_decor_task)
+	# 收完就把 id 置掉：退出时 _wait_owned_tasks() 只 wait「还没 wait 过」的任务，
+	# 重复 wait 同一个 id 会报 Invalid task ID。
+	_decor_task = -1
 	_decor_busy = false
 	var p: Dictionary = _decor_payload
 	var res: Dictionary = p.get("result", {})
@@ -1018,6 +1043,7 @@ func _rebuild_grass_field(cx: float, cz: float) -> void:
 ## 后台生成新 chunk：产出每实例 16 float（xform 9 + origin 3 + custom 4）。
 func _launch_field_gen(keys: Array[Vector2i], cx: float, cz: float) -> void:
 	if _field_task >= 0 and WorkerThreadPool.is_task_completed(_field_task):
+		WorkerThreadPool.wait_for_task_completion(_field_task)
 		_field_task = -1
 	if _field_task >= 0:
 		# 已有在飞任务：新进视窗的 chunk 必须暂存，否则玩家停下后这批块永远缺失。
@@ -1130,6 +1156,7 @@ func _field_gen_thread(payload: Dictionary) -> void:
 ## 主线程分帧上传：每帧至多 FIELD_UPLOAD_BUDGET 个 chunk，避免 recentre 帧一次性上传全部实例。
 func _poll_field_upload(budget: int = 2) -> void:
 	if _field_task >= 0 and WorkerThreadPool.is_task_completed(_field_task):
+		WorkerThreadPool.wait_for_task_completion(_field_task)
 		_field_task = -1
 		# 后台算完的 chunk 立刻入上传队列：不能等下一次 recentre，
 		# 否则玩家一停下，最后一批草就永远不会上屏。
@@ -1665,6 +1692,9 @@ func _process(delta: float) -> void:
 		var slot: Variant = _results.get(i)
 		_results.erase(i)
 		_result_lock.unlock()
+		# 收尾必须 wait：只查 completed 而不 wait，任务头永远留在池子里，
+		# 退出时节点已经 free，池子清尾就会踩到已释放的实例。
+		WorkerThreadPool.wait_for_task_completion(task)
 		r["task"] = -1
 		if slot == null:
 			continue

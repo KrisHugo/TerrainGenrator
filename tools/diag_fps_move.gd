@@ -6,6 +6,7 @@ extends SceneTree
 ##   --near=0    关掉近景急件通道（near_fastlane=false）
 ##   --grass=0   把 GrassScatter 的 _process 整个关掉（只剩渲染）
 ##   --vsync=0   关垂直同步（默认关，避免 60 帧天花板遮住问题）
+##   --merge=0   重建收尾的合并不分帧（一次合完，对照用）
 ##
 ## 用法：
 ##   Godot --path . --resolution 1280x720 --script res://tools/diag_fps_move.gd -- --speed=42 --run=10
@@ -38,6 +39,7 @@ var _grass_on: bool = true
 var _vsync_on: bool = false
 var _tag: String = ""
 var _upload_us: int = -1
+var _merge_us: int = -1
 var _switches_applied: bool = false
 var _warm_us: int = -1
 
@@ -76,6 +78,8 @@ func _initialize() -> void:
 			_vsync_on = float(a.trim_prefix("--vsync=")) > 0.5
 		elif a.begins_with("--upload="):
 			_upload_us = int(a.trim_prefix("--upload="))
+		elif a.begins_with("--merge="):
+			_merge_us = int(a.trim_prefix("--merge="))
 		elif a.begins_with("--tag="):
 			_tag = a.trim_prefix("--tag=")
 	_dir = Vector3(sin(HEADING), 0.0, cos(HEADING))
@@ -101,6 +105,8 @@ func _apply_switches() -> void:
 	_scatter.set("near_fastlane", _near_on)
 	if _upload_us >= 0:
 		_scatter.set("flush_budget_us", _upload_us)
+	if _merge_us >= 0:
+		_scatter.set("merge_budget_us", _merge_us)
 	_switches_applied = true
 
 

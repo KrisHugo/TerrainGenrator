@@ -7,6 +7,11 @@ extends SceneTree
 ## 只会让草躺倒或叠在一起，所以单独锁一条：写进 MultiMesh 的实例必须等于
 ## pack 的转置。
 ##
+## 断言对象是 MultiMesh.buffer 本身（真正喂显卡的那块），不是
+## get_instance_transform()：后者读的是引擎内部的镜像缓存，只要中途发生过一次
+## instance_count 变更就会被清成零 —— 同一份代码时会 0 fail、时全 fail（实测），
+## 拿它当判据等于在测缓存的时序而不是数据。
+##
 ## 用法：
 ##   Godot --path . --resolution 1280x720 --script res://tools/verify_grass_buffer.gd
 
@@ -60,54 +65,49 @@ func _check_all() -> void:
 	var mm: Array = _scatter.get("_mm")
 	var pack_all: Dictionary = _scatter.get("_cell_pack")
 	var cell_slots: Dictionary = _scatter.get("_cell_slots")
-	var buf_all: Array = _scatter.get("_tier_buf")
+	var dirty: Array = _scatter.get("_tier_dirty")
 	var tiers_checked: Dictionary = {}
 	for cell: Vector2i in cell_slots.keys():
 		var rec: Dictionary = cell_slots[cell]
 		var tier: int = int(rec["tier"])
 		if tiers_checked.has(tier):
 			continue
+		# 提交必须真的发生过：还有脏档就说明这一档没上屏，比数据错更严重。
+		if bool(dirty[tier]):
+			_fail += 1
+			print("BUFFER FAIL not_flushed tier=%d（收尾帧应已提交）" % tier)
 		var packs: Dictionary = pack_all.get(cell, {})
 		if not packs.has(tier):
 			continue          # 这一格的新档还在 worker 里，跳过
 		var pack: PackedFloat32Array = packs[tier]
 		var slots: PackedInt32Array = rec["slots"]
 		var n: int = mini(slots.size(), 40)     # 每档抽 40 株足够
-		var multimesh: MultiMesh = mm[tier]
-		var buf: PackedFloat32Array = buf_all[tier]
+		var got_all: PackedFloat32Array = (mm[tier] as MultiMesh).buffer
 		for k in range(n):
 			var s: int = slots[k]
 			var src: int = k * 16
-			var got: Transform3D = multimesh.get_instance_transform(s)
-			var want: Transform3D = Transform3D(
-				Basis(
-					Vector3(pack[src], pack[src + 1], pack[src + 2]),
-					Vector3(pack[src + 3], pack[src + 4], pack[src + 5]),
-					Vector3(pack[src + 6], pack[src + 7], pack[src + 8])),
-				Vector3(pack[src + 9], pack[src + 10], pack[src + 11]))
-			var got_c: Color = multimesh.get_instance_custom_data(s)
-			var want_c: Color = Color(pack[src + 12], pack[src + 13], pack[src + 14], pack[src + 15])
+			var dst: int = s * 16
 			_checked += 1
-			if not _near(got.origin, want.origin) or not _near(got.basis.x, want.basis.x) \
-					or not _near(got.basis.y, want.basis.y) or not _near(got.basis.z, want.basis.z):
+			# 行主序 12 个基向量位：row 0/1/2 = right/up*s/forward 的三分量，
+			# row 3 = 平移；pack 是列主序（每行 3 个分量连排）。
+			var bad: String = ""
+			for f in range(12):
+				var row: int = f / 4
+				var col: int = f % 4
+				var want: float = pack[src + (col * 3 + row) if row < 3 else (9 + col)]
+				if absf(got_all[dst + f] - want) > 0.002:
+					bad = "row%d=%.3f want=%.3f" % [f, got_all[dst + f], want]
+					break
+			if bad == "":
+				for f in range(4):
+					if absf(got_all[dst + 12 + f] - pack[src + 12 + f]) > 0.002:
+						bad = "custom%d=%.3f want=%.3f" % [f, got_all[dst + 12 + f], pack[src + 12 + f]]
+						break
+			if bad != "":
 				_fail += 1
 				if _fail <= 3:
-					print("BUFFER FAIL tier=%d slot=%d origin %s vs %s" % [tier, s, str(got.origin), str(want.origin)])
-			if absf(got_c.r - want_c.r) > 0.002 or absf(got_c.g - want_c.g) > 0.002:
-				_fail += 1
-				if _fail <= 3:
-					print("BUFFER FAIL custom tier=%d slot=%d %s vs %s" % [tier, s, str(got_c), str(want_c)])
-			# 顺带核对缓冲行本身（提交前的那份真相）
-			var bd: int = s * 16
-			if absf(buf[bd + 3] - pack[src + 9]) > 0.002 or absf(buf[bd + 1] - pack[src + 3]) > 0.002:
-				_fail += 1
-				if _fail <= 3:
-					print("BUFFER FAIL raw tier=%d slot=%d row3=%.3f want=%.3f" % [tier, s, buf[bd + 3], pack[src + 9]])
+					print("BUFFER FAIL tier=%d slot=%d %s" % [tier, s, bad])
 		tiers_checked[tier] = true
 		if tiers_checked.size() == 4:
 			break
 	print("BUFFER tiers=%s" % str(tiers_checked.keys()))
-
-
-func _near(a: Vector3, b: Vector3) -> bool:
-	return absf(a.x - b.x) < 0.01 and absf(a.y - b.y) < 0.01 and absf(a.z - b.z) < 0.01
