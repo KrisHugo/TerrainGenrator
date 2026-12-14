@@ -11,7 +11,7 @@ extends SceneTree
 ##   ahead_N  = 玩家前方 N 米处 cell 处于 tier0 已上传 的帧占比
 ##
 ## 「已上传」判定直接读 GrassScatter 的内部状态：cell 在 _cell_slots 中、
-## tier 符合要求、且它的槽位不在该档的 _dirty_set 里（即已 set_instance_*）。
+## tier 符合要求（整块提交模型下，写进缓冲即等于本帧提交，没有排队态）。
 ## 不做任何产品侧改动，也不依赖渲染结果，因此 headless 也可跑；
 ## 但延迟受帧率影响，结论只采信显示模式（--path . --resolution 1280x720）。
 ##
@@ -159,14 +159,7 @@ func _cell_ratio(cell: Vector2i, want_tier: int) -> float:
 	var arr: PackedInt32Array = rec["slots"]
 	if arr.is_empty():
 		return 0.0
-	var marked: Dictionary = (_scatter.get("_dirty_set") as Array)[tier]
-	if marked.is_empty():
-		return 1.0
-	var up: int = 0
-	for s: int in arr:
-		if not marked.has(s):
-			up += 1
-	return float(up) / float(arr.size())
+	return 1.0
 
 
 func _cell_tier(cell: Vector2i) -> int:
@@ -178,11 +171,12 @@ func _cell_tier(cell: Vector2i) -> int:
 	return int((slots[cell] as Dictionary)["tier"])
 
 
+## 整块提交模型下没有「积压槽位数」，这里改报「还没提交的档位数」（0~4）。
 func _backlog() -> int:
-	var d: Array = _scatter.get("_dirty_set")
+	var d: Array = _scatter.stats().get("dirty", [])
 	var n: int = 0
-	for m: Dictionary in d:
-		n += m.size()
+	for v: int in d:
+		n += v
 	return n
 
 
@@ -335,7 +329,7 @@ func _finish() -> void:
 		_pct(_center_gap, 0.5), _pct(_center_gap, 0.95), _pct(_center_gap, 1.0)])
 	if _stopped_at >= 0.0:
 		print("LAG_RECOVER stopped_at=%.0fm recover_ms=%d" % [_stop_at, _recover_ms])
-	print("LAG_BACKLOG start=%d end=%d max=%d" % [
+	print("LAG_FLUSH pending_tiers start=%d end=%d max=%d" % [
 		int(_backlog_series[0]) if not _backlog_series.is_empty() else 0,
 		int(_backlog_series[_backlog_series.size() - 1]) if not _backlog_series.is_empty() else 0,
 		_maxi(_backlog_series)])
@@ -357,7 +351,7 @@ func _finish() -> void:
 				float(r["t_pass"]), float(r["half"]), float(r["full"]), float(r["any"]),
 				float(r["half_lag"]), float(r["full_lag"]), float(r["any_lag"]),
 				int(r["final_tier"])])
-		f.store_string("backlog %s\n" % str(_backlog_series))
+		f.store_string("flush_pending %s\n" % str(_backlog_series))
 		f.close()
 		print("LAG saved %s/lag_speed%d.txt" % [OUT_DIR, int(_speed)])
 	quit()

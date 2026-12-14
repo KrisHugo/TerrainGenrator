@@ -100,7 +100,7 @@ func _apply_switches() -> void:
 		return
 	_scatter.set("near_fastlane", _near_on)
 	if _upload_us >= 0:
-		_scatter.set("upload_budget_us", _upload_us)
+		_scatter.set("flush_budget_us", _upload_us)
 	_switches_applied = true
 
 
@@ -138,10 +138,6 @@ func _foot_ready() -> bool:
 	var arr: PackedInt32Array = rec["slots"]
 	if arr.is_empty():
 		return false
-	var marked: Dictionary = (_scatter.get("_dirty_set") as Array)[0]
-	for s2: int in arr:
-		if marked.has(s2):
-			return false
 	return true
 
 

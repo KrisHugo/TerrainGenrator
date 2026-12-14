@@ -39,11 +39,11 @@ func _rings_ready() -> bool:
 
 
 func _dirty_remaining() -> int:
+	# 整块提交模型：没有逐槽位积压，只有「还没提交的档位数」（0~4）。
+	var d: Array = _scatter.stats().get("dirty", [])
 	var n: int = 0
-	var slots: Array = _scatter.get("_dirty_slots")
-	var idx: Array = _scatter.get("_dirty_i")
-	for t in range(slots.size()):
-		n += maxi(0, (slots[t] as PackedInt32Array).size() - int(idx[t]))
+	for v: int in d:
+		n += v
 	return n
 
 

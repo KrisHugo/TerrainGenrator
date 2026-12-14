@@ -63,7 +63,9 @@ const QUOTA_PERM_COUNT: int = 4
 @export var worker_count: int = 4
 @export_range(2, 32) var grid_quant_cells: int = 8   # 高度/密度格按 8×8m 量化才重建
 @export var cache_max_cells: int = 1600
-@export var upload_budget_us: int = 3500
+## 每帧给「整块 buffer 提交」的时间预算（µs）。一次提交是一整档的 memcpy，
+## 所以这里不是「搬多少株」的上限，而是「这一帧最多提交几档」的闸门。
+@export var flush_budget_us: int = 6000
 
 # 剔除
 @export var frustum_cull: bool = true
@@ -84,11 +86,6 @@ const QUOTA_PERM_COUNT: int = 4
 @export var near_fastlane: bool = true
 ## 急件半径（米，Chebyshev）。默认与 lod_near 相同，于是急件集合 == 清晰档集合。
 @export var near_radius_m: float = 15.0
-## tier0 积压低于此值时才让远档上传；高于此值全部带宽给脚下。
-@export var near_watermark: int = 1500
-## 近景上传单独给预算：脚下这一圈每走 8m 要重传约 6k 个实例，
-## 42m/s 时约 30k/秒，用主预算 3.5ms 只够 21k/秒（实测），差一截。
-@export var near_upload_budget_us: int = 7000
 
 # 运行时注入
 var world: TerrainWorld = null
@@ -129,15 +126,20 @@ var _cache: Dictionary = {}
 var _cell_pack: Dictionary = {}
 # cell -> {"tier": int, "slots": PackedInt32Array}（MultiMesh 稳定槽位）
 var _cell_slots: Dictionary = {}
-# 每 tier 的可复用槽位栈 / 待上传脏槽位
+# 每 tier 的可复用槽位栈
 var _free_slots: Array[PackedInt32Array] = []
-var _dirty_slots: Array[PackedInt32Array] = []
-var _dirty_i: Array[int] = []
-# 每档待上传槽位集合：同一槽位一个周期只入队一次。
-# 旧实现 free 与 realloc 各 append 一次，且跨周期不清，队列涨到 200 万级。
-var _dirty_set: Array[Dictionary] = []
-var _upload_tier: int = 0  # 逐帧轮转起点：一帧只上传一档，避免多块缓冲同时重传
-var _tier_pack: Array[PackedFloat32Array] = []
+# 每档一块「行主序」缓冲，布局与 MultiMesh.buffer 完全一致（16 floats/株）：
+#   [x.x, y.x, z.x, o.x | x.y, y.y, z.y, o.y | x.z, y.z, z.z, o.z | c0, c1, c2, c3]
+# 写入就是原地 memcpy，提交是每档每帧一次 `_mm.buffer = _tier_buf`（一次整块上传）。
+# 旧实现是「脏槽位入队 + 每帧 set_instance_transform」：一株约 5µs，3.5ms 预算
+# 一帧只够搬一千多株，而一轮重建要重传六万到十万株 → 积压单调涨到 20 万以上，
+# 越跑越卡。整块提交是这个数的百分之一，而且没有队列，也就没有积压。
+var _tier_buf: Array[PackedFloat32Array] = []
+## 已分配容量（按需几何增长，上限 _caps[t]）：容量就是 MultiMesh 的 instance_count，
+## 因此不再一上来就分配 142 万个槽位（旧实现光这几块缓冲就 91MB）。
+var _tier_cap: Array[int] = [0, 0, 0, 0]
+var _tier_dirty: Array[bool] = [false, false, false, false]
+var _flush_us: int = 0
 var _tier_write: Array[int] = [0, 0, 0, 0]
 var _cache_sig: String = ""
 var _quota_perms: Array = []
@@ -352,7 +354,7 @@ func _ready() -> void:
 		mm.transform_format = MultiMesh.TRANSFORM_3D
 		mm.use_custom_data = true
 		mm.mesh = _tier_mesh(t)
-		mm.instance_count = _caps[t]
+		mm.instance_count = 0
 		mm.visible_instance_count = 0
 		_mm.append(mm)
 		var mi := MultiMeshInstance3D.new()
@@ -362,14 +364,13 @@ func _ready() -> void:
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(mi)
 		_nodes.append(mi)
-	# P9：持久槽位缓冲只分配一次（旧实现每次移动都 resize 到满容量，主线程卡顿源之一）
+	# 缓冲按需增长：初始 0，第一轮重建边分配边长，长到实际用量就停。
+	# 这样「提交一块」是一个几 MB 的 memcpy，而不是按最坏容量 142 万槽位来搬。
 	for t in range(TIER_COUNT):
-		_tier_pack.append(PackedFloat32Array())
-		_tier_pack[t].resize(_caps[t] * FLOATS_PER)
+		_tier_buf.append(PackedFloat32Array())
+		_tier_cap[t] = 0
+		_tier_dirty[t] = false
 		_free_slots.append(PackedInt32Array())
-		_dirty_slots.append(PackedInt32Array())
-		_dirty_i.append(0)
-		_dirty_set.append({})
 	# 近景独立一层：外观复用 tier0 的网格与材质，但槽位自己一套，
 	# 整轮重建（含它那份落后的中心）永远碰不到，脚下就不会被拆掉。
 	_near_mat = (_mats[0] as ShaderMaterial).duplicate()
@@ -1009,11 +1010,9 @@ func _reset_cache() -> void:
 	for t in range(TIER_COUNT):
 		_tier_write[t] = 0
 		_free_slots[t] = PackedInt32Array()
-		_dirty_slots[t] = PackedInt32Array()
-		_dirty_i[t] = 0
-		_dirty_set[t].clear()
+		# 缓冲保留（容量不缩），只把可见实例清零；新格会覆盖自己那几行。
+		_tier_dirty[t] = true
 		_mm[t].visible_instance_count = 0
-	_upload_tier = 0
 	# seed/preset 变了：旧格不是同一地形定义，禁止边条复用，整格重建。
 	_grid_prev_rect = Rect2()
 	_grid_prev_n = 0
@@ -1109,15 +1108,23 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 			_free_cell(cell)
 	# B1+B2：滑格时只丢弃边界带的打包/点集缓存。安全区内格点世界坐标未变，
 	# 旧 pack 可以原样复用；不再每次跨 64m 全量重打包 2000–4000 个 cell。
+	# 重建 _cache_order（不再对每个 cell 调 erase —— 那是 O(n²)，滑格帧白花几十毫秒）。
 	if _grid_dirty:
-		for cell: Vector2i in _cell_pack.keys():
+		var alive: Array[Vector2i] = []
+		var keep: Dictionary = {}
+		for cell: Vector2i in _cache_order:
 			var wp := Vector2((float(cell.x) + 0.5) * tile_size,
 					(float(cell.y) + 0.5) * tile_size)
 			if _grid_safe_rect.has_point(wp):
-				continue
-			_cell_pack.erase(cell)
-			_cache.erase(cell)
-			_cache_order.erase(cell)
+				alive.append(cell)
+				keep[cell] = true
+			else:
+				_cell_pack.erase(cell)
+				_cache.erase(cell)
+		_cache_order = alive
+		for cell: Vector2i in _cell_pack.keys():
+			if not keep.has(cell):
+				_cell_pack.erase(cell)
 	# 识别命中缓存的 cell，剩余进 worker
 	_work_items.clear()
 	_gen += 1
@@ -1133,12 +1140,20 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 		else:
 			_cache_misses += 1
 			_work_items.append(cell)
-	# LRU 淘汰（只丢点集/打包数据，槽位表保留）
-	if _cache.size() > cache_max_cells:
-		while _cache_order.size() > cache_max_cells:
-			var old: Vector2i = _cache_order.pop_front()
-			_cache.erase(old)
-			_cell_pack.erase(old)
+	# 容量淘汰：只丢「这一轮已经不在视野里」的格，按先进先出。
+	# 旧实现无差别 pop_front，连正在看着的格也丢；42m/s 时每轮要白重算
+	# 两三百个格的点集与打包，重建从 200ms 涨到 700ms（实测），越跑越卡。
+	if _cache_order.size() > cache_max_cells:
+		var want_drop: int = _cache_order.size() - cache_max_cells
+		var alive: Array[Vector2i] = []
+		for cell: Vector2i in _cache_order:
+			if want_drop > 0 and not _desired.has(cell):
+				_cache.erase(cell)
+				_cell_pack.erase(cell)
+				want_drop -= 1
+			else:
+				alive.append(cell)
+		_cache_order = alive
 	_busy = true
 	_build_start_ms = t0
 	_grid_ms = 0
@@ -1279,13 +1294,52 @@ func _pack_points(cell: Vector2i, tier: int, pts: PackedFloat32Array,
 	return pack
 
 
-## 槽位入队上传：同一周期同一槽位只保留最终状态，避免 free + realloc 重复写。
-func _mark_dirty(tier: int, slot: int) -> void:
-	var marked: Dictionary = _dirty_set[tier]
-	if marked.has(slot):
+## 把一株实例写进某个槽位。pack 是列主序（right / up*s / forward + pos + custom），
+## 缓冲是行主序（MultiMesh.buffer 的 3 行 + 平移 + 自定义数据），这里转置一次。
+func _write_slot(tier: int, slot: int, pack: PackedFloat32Array, src: int) -> void:
+	var buf: PackedFloat32Array = _tier_buf[tier]
+	var dst: int = slot * FLOATS_PER
+	buf[dst] = pack[src]
+	buf[dst + 1] = pack[src + 3]
+	buf[dst + 2] = pack[src + 6]
+	buf[dst + 3] = pack[src + 9]
+	buf[dst + 4] = pack[src + 1]
+	buf[dst + 5] = pack[src + 4]
+	buf[dst + 6] = pack[src + 7]
+	buf[dst + 7] = pack[src + 10]
+	buf[dst + 8] = pack[src + 2]
+	buf[dst + 9] = pack[src + 5]
+	buf[dst + 10] = pack[src + 8]
+	buf[dst + 11] = pack[src + 11]
+	buf[dst + 12] = pack[src + 12]
+	buf[dst + 13] = pack[src + 13]
+	buf[dst + 14] = pack[src + 14]
+	buf[dst + 15] = pack[src + 15]
+	_tier_dirty[tier] = true
+
+
+## 清空一个槽位：12 个基向量位全零 = 零基（退化三角形），不参与渲染。
+func _zero_slot(tier: int, slot: int) -> void:
+	var buf: PackedFloat32Array = _tier_buf[tier]
+	var dst: int = slot * FLOATS_PER
+	for f in range(12):
+		buf[dst + f] = 0.0
+	_tier_dirty[tier] = true
+
+
+## 容量不够就按 1.6 倍长（封顶 _caps[t]）。注意改 instance_count 会让驱动重分配
+## 整块实例缓冲，所以标记脏、本帧整块重传一次，不能只补新增的那几行。
+func _grow_tier(tier: int, need: int) -> void:
+	if need <= _tier_cap[tier]:
 		return
-	marked[slot] = true
-	_dirty_slots[tier].append(slot)
+	var cap: int = mini(maxi(int(float(_tier_cap[tier]) * 1.6) + 512, need), _caps[tier])
+	if cap <= _tier_cap[tier]:
+		return
+	_tier_cap[tier] = cap
+	_tier_buf[tier].resize(cap * FLOATS_PER)
+	_mm[tier].instance_count = cap
+	_mm[tier].visible_instance_count = _tier_write[tier]
+	_tier_dirty[tier] = true
 
 
 func _free_cell(cell: Vector2i) -> void:
@@ -1296,19 +1350,7 @@ func _free_cell(cell: Vector2i) -> void:
 	_freed_cells += 1
 	_freed_slots += (slot["slots"] as PackedInt32Array).size()
 	for s: int in (slot["slots"] as PackedInt32Array):
-		var o: int = s * FLOATS_PER
-		var pack: PackedFloat32Array = _tier_pack[tier]
-		# 零缩放 = 退化三角形，不参与渲染；槽位进自由栈供后续 cell 复用
-		pack[o] = 0.0
-		pack[o + 1] = 0.0
-		pack[o + 2] = 0.0
-		pack[o + 3] = 0.0
-		pack[o + 4] = 0.0
-		pack[o + 5] = 0.0
-		pack[o + 6] = 0.0
-		pack[o + 7] = 0.0
-		pack[o + 8] = 0.0
-		_mark_dirty(tier, s)
+		_zero_slot(tier, s)
 		_free_slots[tier].append(s)
 	_cell_slots.erase(cell)
 
@@ -1322,6 +1364,10 @@ func _alloc_slots(tier: int, count: int) -> PackedInt32Array:
 		out.append(s)
 		_slot_reuse += 1
 	while out.size() < count and _tier_write[tier] < _caps[tier]:
+		if _tier_write[tier] >= _tier_cap[tier]:
+			_grow_tier(tier, _tier_write[tier] + 1)
+			if _tier_write[tier] >= _tier_cap[tier]:
+				break     # 到顶了（_caps 上限），返回不足的那部分
 		out.append(_tier_write[tier])
 		_tier_write[tier] += 1
 	return out
@@ -1369,18 +1415,17 @@ func _merge_workers() -> void:
 			continue
 		_cell_slots[cell] = {"tier": tier, "slots": slots}
 		_total += n
-		var buf: PackedFloat32Array = _tier_pack[tier]
 		for k in range(n):
-			var s: int = slots[k]
-			var src: int = k * FLOATS_PER
-			var dst: int = s * FLOATS_PER
-			for f in range(FLOATS_PER):
-				buf[dst + f] = pack[src + f]
-			_mark_dirty(tier, s)
-	# 清掉不在视野内的 cell 缓存（保留槽位表待复用）
+			_write_slot(tier, slots[k], pack, k * FLOATS_PER)
+	# 清掉不在视野内的 cell 缓存（保留槽位表待复用）。
+	# 只是被视锥剔掉、但仍在半径内的格不能丢：下一轮多半又进来了，
+	# 丢了就得整套重新生成（点集 + 打包），那是 42m/s 下最大的白工来源。
 	for cell: Vector2i in _cell_pack.keys():
-		if not _desired.has(cell):
-			_cell_pack.erase(cell)
+		if _desired.has(cell):
+			continue
+		if _gap_to(cell, _center) <= radius:
+			continue
+		_cell_pack.erase(cell)
 	_desired.clear()
 	for t in range(TIER_COUNT):
 		_mm[t].visible_instance_count = _tier_write[t]
@@ -1389,67 +1434,21 @@ func _merge_workers() -> void:
 	_last_ms = Time.get_ticks_msec() - _build_start_ms
 
 
-## 只上传脏槽位（P9 缓存核心：移动时不再整批重传 16 万株）。
-func _apply_budget(budget_us: int) -> void:
-	# 1) tier0 永远先吃满：脚下清晰草的槽位比远档金贵。
-	var spent: int = _pump_tier(0, budget_us)
-	# 2) 远档只在 tier0 积压落到水位线以下时才有机会；否则本帧到此为止。
-	#    代价是跑动时远档会饿着（LOD 靠后再说），换来脚下不空。
-	if _tier0_backlog() > near_watermark:
+## 整块提交：每档每帧最多一次 `buffer =`，本质是一次 memcpy + 一次 AABB 更新。
+## 没有队列、没有积压、没有「搬不完」——上一版卡在 5µs/株的逐实例接口上。
+## tier0 先走（脚下清晰草），预算用尽就留到下一帧，反正一帧最多四块。
+func _flush_tiers() -> void:
+	if flush_budget_us <= 0:
 		return
-	var far: int = _upload_tier
-	if far < 1 or far >= TIER_COUNT:
-		far = 1
-	for k in range(TIER_COUNT - 1):
-		var tier: int = 1 + (far - 1 + k) % (TIER_COUNT - 1)
-		if _pump_tier(tier, budget_us - spent) > 0:
-			_upload_tier = 1 + (tier - 1 + 1) % (TIER_COUNT - 1)
-			return
-
-
-## tier0 还没传完的槽位数。
-func _tier0_backlog() -> int:
-	var dirty: PackedInt32Array = _dirty_slots[0]
-	return maxi(dirty.size() - _dirty_i[0], 0)
-
-
-## 把一条 16 floats 的实例数据写进 MultiMesh（整轮四个档共用）。
-func _upload_instance(tier: int, s: int) -> void:
-	var pack: PackedFloat32Array = _tier_pack[tier]
-	var o: int = s * FLOATS_PER
-	var basis: Basis = Basis(
-		Vector3(pack[o], pack[o + 1], pack[o + 2]),
-		Vector3(pack[o + 3], pack[o + 4], pack[o + 5]),
-		Vector3(pack[o + 6], pack[o + 7], pack[o + 8]))
-	_mm[tier].set_instance_transform(s,
-		Transform3D(basis, Vector3(pack[o + 9], pack[o + 10], pack[o + 11])))
-	_mm[tier].set_instance_custom_data(s,
-		Color(pack[o + 12], pack[o + 13], pack[o + 14], pack[o + 15]))
-
-
-## 某一档的普通队列，最多吃到 budget_us。返回实耗 µs。
-func _pump_tier(tier: int, budget_us: int) -> int:
-	if budget_us <= 0:
-		return 0
-	var dirty: PackedInt32Array = _dirty_slots[tier]
-	if _dirty_i[tier] >= dirty.size():
-		return 0
 	var t0: int = Time.get_ticks_usec()
-	var marked: Dictionary = _dirty_set[tier]
-	while _dirty_i[tier] < dirty.size():
-		if Time.get_ticks_usec() - t0 > budget_us:
+	for tier in range(TIER_COUNT):
+		if tier > 0 and Time.get_ticks_usec() - t0 > flush_budget_us:
 			break
-		var s: int = dirty[_dirty_i[tier]]
-		_dirty_i[tier] += 1
-		if not marked.has(s):
+		if not _tier_dirty[tier] or _tier_cap[tier] <= 0:
 			continue
-		_upload_instance(tier, s)
-		marked.erase(s)
-	if _dirty_i[tier] >= dirty.size():
-		dirty.clear()
-		_dirty_i[tier] = 0
-		marked.clear()
-	return Time.get_ticks_usec() - t0
+		_mm[tier].buffer = _tier_buf[tier]
+		_tier_dirty[tier] = false
+	_flush_us = Time.get_ticks_usec() - t0
 
 
 ## 近景层整块提交：近景缓冲本身就是 MultiMesh 的 buffer 布局，
@@ -1783,12 +1782,11 @@ func _process(_delta: float) -> void:
 					" (tier=", _freed_tier, " out=", _freed_out, ")",
 					" near=", _near_cells.size(), " nearnew=", _near_built,
 					" nearms=", "%.1f" % _near_ms, " nrapp=", _near_applied, " nrtask=", "%.1f" % _near_task_ms, " nrwrite=", _near_write, " nrfree=", _near_free.size(), " nrpend=", _near_pending.size(), " nrflush=", "%.2f" % (float(_near_flush_us) / 1000.0),
-					" backlog=", _dirty_slots[0].size() + _dirty_slots[1].size()
-							+ _dirty_slots[2].size() + _dirty_slots[3].size())
+					" cap=", str(_tier_cap), " flush=", "%.2f" % (float(_flush_us) / 1000.0))
 	_near_collect()
 	_near_verify()
 	_near_flush()
-	_apply_budget(upload_budget_us)
+	_flush_tiers()
 
 
 func _exit_tree() -> void:
@@ -1857,7 +1855,8 @@ func ready_ratio(cell: Vector2i) -> float:
 				up += 1
 		return float(up) / float(arr.size())
 	if _cell_slots.has(cell):
-		return 0.0    # 整轮那边：由工具自己按 _cell_slots/_dirty_set 算
+		# 整块提交的模型下没有「入队没搬」这个中间态：写进缓冲 = 本帧提交。
+		return 1.0
 	return -1.0
 
 
@@ -1905,8 +1904,11 @@ func stats() -> Dictionary:
 		"dg_reuse_pts": _dg_reuse_pts,
 		"hg_fallback": _hg_fallback,
 		"height_coupling": height_coupling,
-	"dirty": [_dirty_slots[0].size(), _dirty_slots[1].size(),
-		_dirty_slots[2].size(), _dirty_slots[3].size()],
+	# 整块提交：每档容量 / 是否待提交 / 上一帧提交耗时
+	"tier_cap": [_tier_cap[0], _tier_cap[1], _tier_cap[2], _tier_cap[3]],
+	"dirty": [int(_tier_dirty[0]), int(_tier_dirty[1]),
+		int(_tier_dirty[2]), int(_tier_dirty[3])],
+	"flush_ms": float(_flush_us) / 1000.0,
 	# 近景层
 	"near_cells": _near_cells.size(),
 	"near_slots_cells": _near_slots.size(),

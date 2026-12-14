@@ -64,11 +64,11 @@ func _cell_of(p: Vector2) -> Vector2i:
 
 
 func _dirty_remaining() -> int:
+	# 整块提交模型：没有逐槽位积压，只有「还没提交的档位数」（0~4）。
+	var d: Array = _scatter.stats().get("dirty", [])
 	var n: int = 0
-	var slots: Array = _scatter.get("_dirty_slots")
-	var idx: Array = _scatter.get("_dirty_i")
-	for t in range(slots.size()):
-		n += maxi(0, (slots[t] as PackedInt32Array).size() - int(idx[t]))
+	for v: int in d:
+		n += v
 	return n
 
 
@@ -139,13 +139,12 @@ func _finish() -> void:
 			_uploaded_total, _run_frames, secs,
 			float(_uploaded_total) / float(maxi(_run_frames, 1)),
 			float(_uploaded_total) / secs])
-		var dslots: Array = _scatter.get("_dirty_slots")
-		var didx: Array = _scatter.get("_dirty_i")
+		var pending: Array = _scatter.stats().get("dirty", [])
 		var writes: Array = _scatter.get("_tier_write")
 		var tier_info: Array = []
-		for t in range(dslots.size()):
-			tier_info.append("t%d:待传%d/已处理%d/槽位%d" % [
-				t, maxi(0, (dslots[t] as PackedInt32Array).size() - int(didx[t])),
+		for t in range(pending.size()):
+			tier_info.append("t%d:待提交%d/已处理%d/槽位%d" % [
+				t, int(pending[t]), 0,
 				int(_uploaded_by_tier[t]), int(writes[t])])
 		lines.append("收尾各档：" + " ".join(tier_info))
 		lines.append("判读：前进距离即玩家在'旧草还在、新草没上屏'窗口里跑过的路；>8m 就会看到明显空带。")
@@ -188,15 +187,13 @@ func _process(delta: float) -> bool:
 
 	var now: int = Time.get_ticks_usec()
 	_run_frames += 1
-	var idx_now: Array = _scatter.get("_dirty_i")
+	# 整块提交后没有「逐槽位搬了多少」的游标，用已写槽位数（packed）的增量代替，
+	# 口径仍是「本轮又往缓冲里写了多少株」。
+	var packed_now: Array = _scatter.get("packed")
 	var made: int = 0
-	for t in range(idx_now.size()):
-		var cur: int = int(idx_now[t])
-		var tier_made: int = 0
-		if cur < int(_prev_idx[t]):
-			tier_made = int(_prev_idx[t])
-		else:
-			tier_made = cur - int(_prev_idx[t])
+	for t in range(packed_now.size()):
+		var cur: int = int(packed_now[t])
+		var tier_made: int = maxi(cur - int(_prev_idx[t]), 0)
 		made += tier_made
 		_uploaded_by_tier[t] = int(_uploaded_by_tier[t]) + tier_made
 		_prev_idx[t] = cur
@@ -224,15 +221,7 @@ func _process(delta: float) -> bool:
 		c["dist"] = _pos.distance_to(c["pos_start"])
 		c["req_lag"] = int(c["frame_start"]) - int(c["req_frame"])
 		c["dirty"] = _dirty_remaining()
-		# 统计脏队列里有多少是重复槽位：free + realloc 会对同一槽位重复入队。
-		var uniq: Dictionary = {}
-		var dslots: Array = _scatter.get("_dirty_slots")
-		var didx: Array = _scatter.get("_dirty_i")
-		for t in range(dslots.size()):
-			var arr: PackedInt32Array = dslots[t]
-			for k in range(int(didx[t]), arr.size()):
-				uniq["%d:%d" % [t, arr[k]]] = true
-		c["dirty_unique"] = uniq.size()
+		c["dirty_unique"] = -1   # 没有入队了，重复槽位这个问题不存在了
 		c["drain_frames"] = -1
 		c["missing"] = -1
 		c["hits"] = int(_scatter.get("_cache_hits"))

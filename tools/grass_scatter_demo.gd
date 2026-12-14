@@ -89,8 +89,9 @@ func _process(delta: float) -> bool:
 	var uploaded: bool = int(vis[0]) == int(pck[0]) and int(vis[1]) == int(pck[1]) and int(vis[2]) == int(pck[2])
 	var settled: bool = not bool(st["busy"]) and int(st["total"]) > 100000 and uploaded
 	if settled and not _shot_top:
-		var pk: PackedFloat32Array = _scatter.get("_tier_pack")[0]
-		print("SCATTER DBG cam=", str(_cam.global_position), " inst_y=", pk[10], " inst_x=", pk[9], " inst_z=", pk[11])
+		var pk: PackedFloat32Array = _scatter.get("_tier_buf")[0]
+		# 行主序：平移在每株的第 3/7/11 位
+		print("SCATTER DBG cam=", str(_cam.global_position), " inst_y=", pk[7], " inst_x=", pk[3], " inst_z=", pk[11])
 		_save("01_top")
 		_shot_top = true
 		# 平视：贴近地面朝前看

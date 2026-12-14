@@ -95,7 +95,8 @@ func _initialize() -> void:
 	# 1/2) 缓存 + 并行
 	_check(gs.contains("_cell_slots"), "cache_slot_table", "稳定 slot 表")
 	_check(gs.contains("_cell_pack"), "cache_cell_pack", "逐 cell 打包缓存")
-	_check(gs.contains("_dirty_slots"), "cache_dirty_upload", "只上传脏槽位")
+	_check(gs.contains("_tier_dirty") and gs.contains("_mm[tier].buffer = _tier_buf[tier]"),
+			"cache_bulk_upload", "整块提交：每档一次 buffer 赋值")
 	_check(gs.contains("add_group_task"), "parallel_group_task", "工作线程组并行生成")
 	_check(gs.contains("_worker_out[wi]"), "parallel_disjoint_write", "每 worker 独立结果数组")
 	_check(gs.contains("_rt_sample(_rg_data"), "height_coupling_growth", "草高乘地形生长因子")
