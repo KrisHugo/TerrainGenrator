@@ -66,6 +66,21 @@ uniform float mid_dist = 40.0;
 uniform vec2 field_origin = vec2(0.0);
 uniform vec3 cam_pos = vec3(0.0);
 
+// ---- P10：tier0 显卡常驻环带 ----
+// MultiMesh 实例编号 → (格偏移, 格内序号)；位置/朝向/高度/色调全部由世界格整数 hash
+// + 高度网格纹理现算（与 CPU 的 quota 点集/打包逐式一致）。实例缓冲启动传一次，
+// 移动时只改 gpu_cam_cell；被配额剔除的实例整株退化。
+uniform float gpu_mode = 0.0;
+uniform int gpu_seed = 1337;
+uniform float gpu_tile = 8.0;
+uniform vec2 gpu_cam_cell = vec2(0.0, 0.0);
+uniform sampler2D gpu_grid_tex : filter_nearest, repeat_disable;   // 65×65 RGBAF: y, nx, nz, growth
+uniform sampler2D gpu_ring_tex : filter_nearest, repeat_disable;   // 5×5 RGBAF: 每格配额 n0
+uniform sampler2D gpu_perm_tex : filter_nearest, repeat_disable;   // 1600×4 RGBAF: 4 份置换表
+uniform vec2 gpu_grid_origin = vec2(0.0, 0.0);
+uniform vec2 gpu_grid_inv = vec2(1.0, 1.0);
+uniform float gpu_grid_n = 2.0;
+
 varying float v_h;        // UV.y 高度权重（根 0 → 尖 1）
 varying float v_tint;     // 逐株色调
 varying vec2 v_world;     // 世界 XZ
@@ -114,86 +129,203 @@ float bayer4(vec2 c) {
 	return m[p.y * 4 + p.x] / 16.0;
 }
 
+// ---------- P10 GPU 常驻层的整数哈希（与 TerrainKernel.hash2 逐位一致）----------
+uint gpu_hash_bits(int ix, int iz, int seed) {
+	uint h = uint(ix) * 374761393u + uint(iz) * 668265263u + uint(seed) * 1442695041u;
+	h = (h ^ (h >> 13u)) * 1274126177u;
+	return h ^ (h >> 16u);
+}
+
+float gpu_hash2(int ix, int iz, int seed) {
+	return float(gpu_hash_bits(ix, iz, seed)) / 4294967295.0;
+}
+
+// GDScript round(): 0.5 远离零取整；GLSL round() 对 .5 的行为由实现定，这里显式写死。
+float gpu_round(float x) {
+	return x >= 0.0 ? floor(x + 0.5) : -floor(-x + 0.5);
+}
+
+// CPU 的 round(世界坐标×10)：世界坐标为负时 .5 必须向负方向取整（远离零）。
+// 世界坐标 = 格号×8 + 格内偏移；格号×80 是精确整数，只对格内偏移取整。
+int gpu_world_key(int cell_i, float inner01) {
+	int base = cell_i * 80;
+	return cell_i >= 0 ? base + int(floor(inner01 * 10.0 + 0.5))
+			: base - int(floor(0.5 - inner01 * 10.0));
+}
+
 void vertex() {
 	float wt = time_override >= 0.0 ? time_override : TIME;  // 矩阵回归可冻结
 	float t = clamp(UV.y, 0.0, 1.0);
 	v_h = t;
-	v_tint = clamp(INSTANCE_CUSTOM.g, 0.0, 1.0);
-	v_world = field_origin + INSTANCE_CUSTOM.ba;
+	// 逐株数据：非 GPU 档来自实例自定义数据；GPU 档由世界格 + 序号现算。
+	float phase_r = INSTANCE_CUSTOM.r;
+	float tint_g = INSTANCE_CUSTOM.g;
+	vec2 wpos = field_origin + INSTANCE_CUSTOM.ba;
+	vec3 origin;
+	vec3 up_n = vec3(0.0, 1.0, 0.0);
+	bool gpu_invalid = false;
 
-	// 实例原点（世界坐标）—— 整株共用一阵风，叶片不会被撕开。
-	vec3 origin = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	if (gpu_mode > 0.5) {
+		// 5×5 近景环：实例池 = 25 格 × 1600 株。ci 决定相对相机格的偏移，k 是格内序号。
+		int iid = INSTANCE_ID;
+		int k = iid % 1600;
+		int ci = iid / 1600;
+		int dxr = (ci % 5) - 2;
+		int dzr = (ci / 5) - 2;
+		ivec2 wc = ivec2(int(floor(gpu_cam_cell.x + 0.5)),
+				int(floor(gpu_cam_cell.y + 0.5))) + ivec2(dxr, dzr);
+		vec2 ruv = (vec2(float(dxr + 2), float(dzr + 2)) + 0.5) / 5.0;
+		int n0 = int(floor(textureLod(gpu_ring_tex, ruv, 0.0).r + 0.5));
+		if (k >= n0) {
+			// 超出该格配额：不在这里 return（Godot 禁止 vertex 里 return），
+			// 记标志后整株折成一点并跳过风/纹理计算。
+			gpu_invalid = true;
+			origin = vec3(0.0);
+		} else {
+			// 位置：与 CPU quota 点集完全同式（置换表 + 偏移 + 抖动）。
+			int pidx = clamp(int(gpu_hash2(wc.x, wc.y, gpu_seed + 601) * 4.0), 0, 3);
+			int off = int(gpu_hash2(wc.x, wc.y, gpu_seed + 602) * 1600.0) % 1600;
+			float puv_x = (float((k + off) % 1600) + 0.5) / 1600.0;
+			float puv_y = (float(pidx) + 0.5) / 4.0;
+			int slot = int(textureLod(gpu_perm_tex, vec2(puv_x, puv_y), 0.0).r + 0.5);
+			int gx = slot % 40;
+			int gz = slot / 40;
+			float cell_m = gpu_tile / 40.0;
+			float h1 = gpu_hash2(wc.x * 1600 + k, wc.y * 1600 - k, gpu_seed + 501);
+			float h2 = gpu_hash2(wc.x * 1600 + k + 911, wc.y * 1600 - k - 577, gpu_seed + 502);
+			float lx = (float(gx) + 0.15 + h1 * 0.7) * cell_m;
+			float lz = (float(gz) + 0.15 + h2 * 0.7) * cell_m;
+			float wx = float(wc.x) * gpu_tile + lx;
+			float wz = float(wc.y) * gpu_tile + lz;
+			// 姿态 hash 用 round(世界坐标×10)：CPU 点集先把位置存成 float32 世界坐标再 ×10 取整
+			// （94000 量级下 ulp≈0.0078，×10 后 0.078，必须先在 float32 世界坐标上落地再减掉
+			// 格原点，才能和 CPU 落在同一边）；负格 .5 方向由 gpu_world_key 处理。
+			int kx = gpu_world_key(wc.x, wx - float(wc.x) * gpu_tile);
+			int kz = gpu_world_key(wc.y, wz - float(wc.y) * gpu_tile);
 
-	// ---- 阵风层：世界 XZ 滚动 FBM，波宽 10~20m ----
-	// 避坑 1：wind_direction 零向量 ⇒ 归一化 NaN ⇒ 整片草消失。此处强制兜底。
-	vec2 wd = wind_direction.xz;
-	if (dot(wd, wd) < 0.0001) {
-		wd = vec2(1.0, 0.0);
+			// 高度(y) / 坡面法线(nx,nz) / 生长因子：65×65 网格纹理手动双线性，同 _grid_query_hg。
+			vec2 g = (vec2(wx, wz) - gpu_grid_origin) * gpu_grid_inv;
+			float gn = gpu_grid_n;
+			float ix0 = clamp(floor(g.x), 0.0, gn - 2.0);
+			float iz0 = clamp(floor(g.y), 0.0, gn - 2.0);
+			float ttx = clamp(g.x - ix0, 0.0, 1.0);
+			float ttz = clamp(g.y - iz0, 0.0, 1.0);
+			vec2 gux = vec2((ix0 + 0.5) / gn, (ix0 + 1.5) / gn);
+			vec2 guz = vec2((iz0 + 0.5) / gn, (iz0 + 1.5) / gn);
+			vec4 s00 = textureLod(gpu_grid_tex, vec2(gux.x, guz.x), 0.0);
+			vec4 s10 = textureLod(gpu_grid_tex, vec2(gux.y, guz.x), 0.0);
+			vec4 s01 = textureLod(gpu_grid_tex, vec2(gux.x, guz.y), 0.0);
+			vec4 s11 = textureLod(gpu_grid_tex, vec2(gux.y, guz.y), 0.0);
+			vec4 gv = mix(mix(s00, s10, ttx), mix(s01, s11, ttx), ttz);
+			float wy = gv.r;
+			vec3 up0 = normalize(vec3(gv.g, 1.0, gv.b));
+			float tilt_x = (gpu_hash2(kx + 17, kz - 31, gpu_seed + 21) - 0.5) * 0.42;
+			float tilt_z = (gpu_hash2(kx - 11, kz + 9, gpu_seed + 22) - 0.5) * 0.42;
+			vec3 up = normalize(up0 + vec3(tilt_x, 0.0, tilt_z));
+			float yaw = gpu_hash2(kx * 7 + kz, kx - kz * 3, gpu_seed + 23) * TAU;
+			vec3 right = vec3(1.0, 0.0, 0.0) - up * up.x;
+			if (dot(right, right) < 0.0001) {
+				right = vec3(0.0, 0.0, -1.0) - up * up.z;
+			}
+			right = normalize(right);
+			// Vector3.rotated(up, yaw) 的 Rodrigues 展开。
+			float cy = cos(yaw);
+			float sy = sin(yaw);
+			right = right * cy + cross(up, right) * sy + up * dot(up, right) * (1.0 - cy);
+			vec3 forward = normalize(cross(up, right));
+			float s = (0.8 + gpu_hash2(kx + 101, kz * 3 - 17, gpu_seed + 24) * 0.4) * gv.a;
+
+			origin = vec3(wx, wy, wz);
+			// 实例矩阵为恒等（缓冲零变换），本地顶点直接摆到世界坐标。
+			VERTEX = right * VERTEX.x + (up * s) * VERTEX.y + forward * VERTEX.z + origin;
+			phase_r = gpu_hash2(kx + 5, kz * 13, gpu_seed + 25);
+			tint_g = gpu_hash2(kx + 9, kz * 17, gpu_seed + 26);
+			wpos = vec2(wx, wz);
+			up_n = up;
+		}
+	} else {
+		// 实例原点（世界坐标）—— 整株共用一阵风，叶片不会被撕开。
+		origin = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	}
-	wd = normalize(wd);
-	vec2 gwind = -wd;                                   // 波前从一侧推向另一侧
-	vec2 gust_uv = origin.xz / gust_wavelength
-		- gwind * (wt * gust_speed / gust_wavelength)
-		+ INSTANCE_CUSTOM.r * 0.0;                       // 相位不参与阵风（保持连片）
-	float gust = fbm(gust_uv + vec2(11.3, 7.1));
-	float gust01 = smoothstep(0.22, 0.62, gust);         // 风带（可辨的推进波前）
+	v_tint = clamp(tint_g, 0.0, 1.0);
+	v_world = wpos;
 
-	// 阵风微调风向，让草浪不是笔直平移。
-	float ang = (gust - 0.5) * gust_dir_variance;
-	mat2 rot = mat2(vec2(cos(ang), -sin(ang)), vec2(sin(ang), cos(ang)));
-	vec2 dir2 = normalize(rot * wd);
+	if (gpu_invalid) {
+		VERTEX = vec3(0.0);
+		NORMAL = vec3(0.0, 1.0, 0.0);
+		v_wind = 0.0;
+	} else {
+		// ---- 阵风层：世界 XZ 滚动 FBM，波宽 10~20m ----
+		// 避坑 1：wind_direction 零向量 ⇒ 归一化 NaN ⇒ 整片草消失。此处强制兜底。
+		vec2 wd = wind_direction.xz;
+		if (dot(wd, wd) < 0.0001) {
+			wd = vec2(1.0, 0.0);
+		}
+		wd = normalize(wd);
+		vec2 gwind = -wd;                                   // 波前从一侧推向另一侧
+		vec2 gust_uv = origin.xz / gust_wavelength
+			- gwind * (wt * gust_speed / gust_wavelength)
+			+ vec2(phase_r * 0.0);                          // 相位不参与阵风（保持连片）
+		float gust = fbm(gust_uv + vec2(11.3, 7.1));
+		float gust01 = smoothstep(0.22, 0.62, gust);         // 风带（可辨的推进波前）
 
-	// ---- 抖动层：sin(TIME*15 + phase)，相位来自世界坐标 hash（非 INSTANCE_ID）----
-	// INSTANCE_CUSTOM.r 是烘焙时按世界格 hash 写入的，邻株天然不同步。
-	float phase = INSTANCE_CUSTOM.r * TAU;
-	float jitter = sin(wt * jitter_speed + phase);
-	float jitter01 = 0.5 + 0.5 * jitter;                 // (-1,1) → (0,1)：只倒下回摆，不左右对称甩
+		// 阵风微调风向，让草浪不是笔直平移。
+		float ang = (gust - 0.5) * gust_dir_variance;
+		mat2 rot = mat2(vec2(cos(ang), -sin(ang)), vec2(sin(ang), cos(ang)));
+		vec2 dir2 = normalize(rot * wd);
 
-	// ---- 合成弯曲量（始终 ≥0：顺风向倒下，绝不反向）----
-	float bend = wind_strength * wind_enabled
-		* mix(1.0 - gust_strength, 1.0, gust01)
-		* mix(1.0 - jitter_strength, 1.0, jitter01);
+		// ---- 抖动层：sin(TIME*15 + phase)，相位来自世界坐标 hash（非 INSTANCE_ID）----
+		// phase_r 是烘焙时按世界坐标 hash 写入的，邻株天然不同步。
+		float phase = phase_r * TAU;
+		float jitter = sin(wt * jitter_speed + phase);
+		float jitter01 = 0.5 + 0.5 * jitter;                 // (-1,1) → (0,1)：只倒下回摆，不左右对称甩
 
-	// ---- P9 飓风：周期门控 × 时间钟形包络 × 空间行进波前 ----
-	// 周期哈希决定该周期是否出现、峰值时刻与强度倍率 —— 偶发而非每周期都来。
-	float cyc = floor(wt / max(hurricane_period, 1.0));
-	float local_t = fract(wt / max(hurricane_period, 1.0));
-	float fire = step(0.52, cycle_hash(cyc));        // 约 48% 的周期有飓风
-	float peak_at = 0.28 + 0.44 * cycle_hash(cyc + 19.0);
-	float hw = max(hurricane_peak, 0.01);
-	float dt = (local_t - peak_at) / hw;
-	float envelope = exp(-dt * dt * 2.2);             // 钟形，峰值附近才压倒
-	// 波前沿风向扫过：投影 / 波长 - 时间推进，平滑带只在波峰附近强。
-	float proj = dot(origin.xz, wd);
-	float front = sin((proj / max(hurricane_wavelength, 1.0)
-			- wt * hurricane_speed / max(hurricane_wavelength, 1.0)) * TAU);
-	float band = smoothstep(0.05, 0.85, front);
-	float hurricane = hurricane_on * wind_enabled * fire * envelope * band
-		* hurricane_strength * (0.75 + 0.5 * cycle_hash(cyc + 7.0));
-	bend += hurricane;                               // 与常态风同向，绝不反向
-	v_wind = bend;
+		// ---- 合成弯曲量（始终 ≥0：顺风向倒下，绝不反向）----
+		float bend = wind_strength * wind_enabled
+			* mix(1.0 - gust_strength, 1.0, gust01)
+			* mix(1.0 - jitter_strength, 1.0, jitter01);
 
-	// ---- 三次贝塞尔剖面：p0 根(0) / p1 根+刚度 / p2 根+风向×弯曲 / p3 尖端 ----
-	float it = 1.0 - t;
-	float bez = 3.0 * it * it * t * stiffness
-		+ 3.0 * it * t * t * 1.0
-		+ t * t * t * 1.0;                                // 0→1 平滑 S 形
-	// 避坑 2：位移必须乘 pow(UV.y,k)，根部才不动；否则整片像布平移。
-	float weight = bez * pow(t, 1.4);
-	vec3 wind_world = vec3(dir2.x, 0.0, dir2.y) * bend * weight;
+		// ---- P9 飓风：周期门控 × 时间钟形包络 × 空间行进波前 ----
+		// 周期哈希决定该周期是否出现、峰值时刻与强度倍率 —— 偶发而非每周期都来。
+		float cyc = floor(wt / max(hurricane_period, 1.0));
+		float local_t = fract(wt / max(hurricane_period, 1.0));
+		float fire = step(0.52, cycle_hash(cyc));        // 约 48% 的周期有飓风
+		float peak_at = 0.28 + 0.44 * cycle_hash(cyc + 19.0);
+		float hw = max(hurricane_peak, 0.01);
+		float dt = (local_t - peak_at) / hw;
+		float envelope = exp(-dt * dt * 2.2);             // 钟形，峰值附近才压倒
+		// 波前沿风向扫过：投影 / 波长 - 时间推进，平滑带只在波峰附近强。
+		float proj = dot(origin.xz, wd);
+		float front = sin((proj / max(hurricane_wavelength, 1.0)
+				- wt * hurricane_speed / max(hurricane_wavelength, 1.0)) * TAU);
+		float band = smoothstep(0.05, 0.85, front);
+		float hurricane = hurricane_on * wind_enabled * fire * envelope * band
+			* hurricane_strength * (0.75 + 0.5 * cycle_hash(cyc + 7.0));
+		bend += hurricane;                               // 与常态风同向，绝不反向
+		v_wind = bend;
 
-	// 世界位移 → 局部位移（vec4*MODEL_MATRIX = 逆旋转，L4 同款做法）。
-	VERTEX += (vec4(wind_world, 0.0) * MODEL_MATRIX).xyz;
+		// ---- 三次贝塞尔剖面：p0 根(0) / p1 根+刚度 / p2 根+风向×弯曲 / p3 尖端 ----
+		float it = 1.0 - t;
+		float bez = 3.0 * it * it * t * stiffness
+			+ 3.0 * it * t * t * 1.0
+			+ t * t * t * 1.0;                                // 0→1 平滑 S 形
+		// 避坑 2：位移必须乘 pow(UV.y,k)，根部才不动；否则整片像布平移。
+		float weight = bez * pow(t, 1.4);
+		vec3 wind_world = vec3(dir2.x, 0.0, dir2.y) * bend * weight;
 
-	// 草法线向地形法线混合：实例 Y 轴即坡面法线，局部写成 UP，经实例矩阵
-	// 变换后即为世界坡面法线（L4 同款）。再加一点顺风倾斜让受光随草浪变化。
-	// P9：tier3 大贴片有真实 NORMAL 数组，用它与坡面法线混合，远景才有体积明暗。
-	vec3 n = vec3(0.0, 1.0, 0.0);
-	if (lod_tier == 3) {
-		n = normalize(mix(NORMAL, vec3(0.0, 1.0, 0.0), 0.55));
+		// 世界位移 → 局部位移（vec4*MODEL_MATRIX = 逆旋转，L4 同款做法；GPU 档模型矩阵为恒等）。
+		VERTEX += (vec4(wind_world, 0.0) * MODEL_MATRIX).xyz;
+
+		// 草法线向地形法线混合：非 GPU 档实例 Y 轴即坡面法线，局部写成 UP 经实例矩阵变换，
+		// 再加一点顺风倾斜让受光随草浪变化；GPU 档直接就是世界坡面法线。
+		// P9：tier3 大贴片有真实 NORMAL 数组，用它与坡面法线混合，远景才有体积明暗。
+		vec3 n = (gpu_mode > 0.5) ? normalize(up_n) : vec3(0.0, 1.0, 0.0);
+		if (lod_tier == 3) {
+			n = normalize(mix(NORMAL, vec3(0.0, 1.0, 0.0), 0.55));
+		}
+		n = mix(n, normalize(vec3(dir2.x, 2.0, dir2.y)), 1.0 - terrain_normal_blend);
+		NORMAL = n;
 	}
-	n = mix(n, normalize(vec3(dir2.x, 2.0, dir2.y)), 1.0 - terrain_normal_blend);
-	NORMAL = n;
 }
 
 void fragment() {

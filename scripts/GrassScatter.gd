@@ -30,6 +30,14 @@ const QUOTA_GRID: int = 40
 const MAX_PER_CELL: int = 1600
 const QUOTA_STEPS: Array[int] = [1, 2, 10, 30]
 const QUOTA_PERM_COUNT: int = 4
+## P10：tier0 显卡常驻环带。默认参数下 tier0 = 相机所在格 ±2 格（5×5=25 格），
+## 每格固定 1600 席位（= MAX_PER_CELL），整池 40000 实例启动上传一次、之后不再写。
+const GPU_RING_RADIUS: int = 2
+const GPU_RING_SIDE: int = 5
+const GPU_RING_CELLS: int = 25
+const GPU_RING_POOL: int = 40000
+## 密度线程预取半径（格，Chebyshev）：相机跨 1 格后新环带的格都已提前算好。
+const GPU_PREFETCH: int = 4
 
 @export var density_map: Texture2D
 @export var height_map: Texture2D
@@ -93,6 +101,9 @@ const QUOTA_PERM_COUNT: int = 4
 @export var near_fastlane: bool = true
 ## 急件半径（米，Chebyshev）。默认与 lod_near 相同，于是急件集合 == 清晰档集合。
 @export var near_radius_m: float = 15.0
+## P10：tier0 由显卡常驻环带渲染（5×5 格固定实例池 + 高度/密度纹理，顶点着色器现算）。
+## 诊断可传 `-- --gpu-tier0=0` 切回旧 CPU 近景层做 A/B 对照。
+@export var gpu_tier0: bool = true
 ## 诊断用：true 时在 _process 里给各段计时，写进 _prof_sections（默认关，无开销）。
 @export var profile_sections: bool = false
 var _prof_sections: PackedInt32Array = PackedInt32Array()
@@ -202,6 +213,37 @@ var _near_ms: float = 0.0                 # 急件本帧墙钟
 var _near_fail: int = 0                   # 生成失败/容量不足次数
 var _near_nocache: int = 0                # 连点集都没有、只能等整轮的次数
 var _near_applied: int = 0                # 真正建成（含 worker 回填）的格数
+
+# ---- P10：tier0 显卡常驻环带 ----------------------------------------------
+var _gpu_on: bool = false
+var _node_active: bool = true
+var _gpu_node: MultiMeshInstance3D = null
+var _gpu_mm: MultiMesh = null
+var _gpu_mat: ShaderMaterial = null
+var _gpu_ready: bool = false
+var _gpu_grid_tex: ImageTexture = null
+var _gpu_ring_tex: ImageTexture = null
+var _gpu_perm_tex: ImageTexture = null
+## 高度/法线/生长纹理的原始浮点（65×65×4）由网格线程填、主线程取回后上传。
+var _gpu_grid_payload: PackedFloat32Array = PackedFloat32Array()
+var _gpu_grid_payload_n: int = 0
+var _gpu_grid_payload_rect: Rect2 = Rect2()
+var _gpu_grid_rect: Rect2 = Rect2()
+var _gpu_grid_tex_n: int = 0
+## 密度缓存：Vector2i cell -> n0（由专用线程按相机格邻域预计算，1.6ms/格）。
+var _gpu_dense_cells: Dictionary = {}
+var _gpu_dense_mutex: Mutex = null
+var _gpu_dense_sem: Semaphore = null
+var _gpu_dense_thread: Thread = null
+var _gpu_dense_target: Vector2i = Vector2i(99999, 99999)
+var _gpu_dense_seed: int = 0
+var _gpu_dense_quit: bool = false
+var _gpu_dense_version: int = 0
+var _gpu_cam_cell: Vector2i = Vector2i(99999, 99999)
+var _gpu_ring_origin: Vector2i = Vector2i(99999, 99999)
+var _gpu_ring_missing: int = GPU_RING_CELLS
+var _gpu_ring_version: int = -1
+var _gpu_ring_instances: int = 0
 
 # 高度/密度/生长格
 var _hg_n: int = 97
@@ -350,6 +392,17 @@ func _reprepare_runtime() -> void:
 
 func _ready() -> void:
 	_ensure_quota_perms()
+	# P10：解析开关 + 参数边界（只支持默认几何：8m 格 / 15m 清晰档 / 全量密度 / quota）。
+	_gpu_on = gpu_tier0
+	for a: String in OS.get_cmdline_user_args():
+		if a == "--gpu-tier0=0":
+			_gpu_on = false
+		elif a == "--gpu-tier0=1":
+			_gpu_on = true
+	if _gpu_on and (not is_equal_approx(tile_size, 8.0) or not is_equal_approx(lod_near, 15.0)
+			or not quota_mode or preview_density < 0.999 or decimation_mode != 0):
+		push_warning("GrassScatter: gpu_tier0 需要 tile_size=8 / lod_near=15 / quota_mode / 全密度，已回退旧路径")
+		_gpu_on = false
 	if runtime_mode:
 		_reprepare_runtime()
 	else:
@@ -420,12 +473,15 @@ func _ready() -> void:
 	_near_node.material_override = _near_mat
 	_near_node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(_near_node)
-	if near_fastlane:
+	if near_fastlane and not _gpu_on:
 		_near_mutex = Mutex.new()
 		_near_sem = Semaphore.new()
 		_near_thread = Thread.new()
 		_near_thread.start(Callable(self, "_near_thread_loop"))
-	print("GRASS scatter ready chunks=", _chunk_offsets.size(), " tiers=", TIER_COUNT)
+	if _gpu_on:
+		_gpu_init()
+	print("GRASS scatter ready chunks=", _chunk_offsets.size(), " tiers=", TIER_COUNT,
+			" gpu_tier0=", _gpu_on)
 
 
 ## P9：程序化 64×64 切线空间法线贴图（供 tier3 大贴片使用，无外部资产依赖）。
@@ -1062,6 +1118,22 @@ func _reset_cache() -> void:
 	_near_task_job.clear()
 	_near_task_out.clear()
 	_near_waiting.clear()
+	# GPU 层：旧 seed/定义下的密度缓存与环带纹理作废，网格重传前先隐藏，避免错高度。
+	if _gpu_on:
+		if _gpu_dense_mutex != null:
+			_gpu_dense_mutex.lock()
+			_gpu_dense_cells.clear()
+			_gpu_dense_version += 1
+			_gpu_dense_target = Vector2i(99999, 99999)
+			_gpu_dense_seed = -1
+			_gpu_dense_mutex.unlock()
+			_gpu_dense_sem.post()
+		_gpu_cam_cell = Vector2i(99999, 99999)
+		_gpu_ring_origin = Vector2i(99999, 99999)
+		_gpu_ring_missing = GPU_RING_CELLS
+		_gpu_ring_instances = 0
+		_gpu_ready = false
+		_gpu_check_visible()
 	_grid_dirty = true
 
 
@@ -1126,6 +1198,9 @@ func _start_rebuild(c: Vector2i, focus: Vector3) -> void:
 				continue
 			var tier: int = _tier_for(cell)
 			if tier < 0:
+				continue
+			# GPU 常驻环带接管 tier0：整轮不再为这 25 格做点集/打包/槽位/上传。
+			if _gpu_on and tier == 0:
 				continue
 			_build_cells.append(cell)
 			_desired[cell] = tier
@@ -1216,6 +1291,7 @@ func _drain_rebuild() -> void:
 				WorkerThreadPool.wait_for_task_completion(_grid_id)
 				_grid_ms = Time.get_ticks_msec() - _build_start_ms
 				_grid_id = -1
+				_gpu_upload_grid()
 			_release_step(0)
 			_after_release()
 		elif _phase == 2:
@@ -1287,6 +1363,8 @@ func _grid_thread() -> void:
 		_rd_prev = PackedFloat32Array()
 		_rg_prev = PackedFloat32Array()
 	_grid_cpu_ms = (Time.get_ticks_usec() - enter_us) / 1000
+	if _gpu_on:
+		_gpu_pack_grid_payload()
 	_grid_dirty = false
 
 
@@ -1673,7 +1751,12 @@ func _flush_tiers() -> void:
 	for tier in range(TIER_COUNT):
 		if tier > 0 and Time.get_ticks_usec() - t0 > flush_budget_us:
 			break
-		if not _tier_dirty[tier] or _tier_cap[tier] <= 0:
+		if not _tier_dirty[tier]:
+			continue
+		if _tier_cap[tier] <= 0:
+			# GPU 档接管后 tier0 容量恒为 0：没有东西要传，但别让脏标志永远挂着
+			# （截图/回归工具的 dirty 计数会一直等它清零）。
+			_tier_dirty[tier] = false
 			continue
 		_mm[tier].buffer = _tier_buf[tier]
 		_tier_dirty[tier] = false
@@ -1950,6 +2033,293 @@ func _near_release(cell: Vector2i) -> void:
 		_near_dirty = true
 
 
+# ============================================================================
+# P10：tier0 显卡常驻环带
+#   · 固定 5×5 格环带 × 每格 1600 席位的 MultiMesh；实例矩阵恒等（零变换），
+#     顶点着色器用 INSTANCE_ID + 整数 hash + 高度纹理现算每株的位置/姿态/高度。
+#   · 移动只改 gpu_cam_cell uniform；实例缓冲启动上传一次，移动时 0 字节上传。
+#   · 密度 n0 很贵（CoverageField.sample ≈1.6ms/格），所以专用线程按相机格
+#     预取 9×9 邻域，主线程只用缓存值写一张 5×5 的配额小纹理。
+# ============================================================================
+
+func _gpu_init() -> void:
+	_gpu_mat = (_mats[0] as ShaderMaterial).duplicate()
+	_gpu_mat.set_shader_parameter("lod_tier", 0)
+	_gpu_mat.set_shader_parameter("gpu_mode", 1.0)
+	_gpu_mat.set_shader_parameter("gpu_seed", seed)
+	_gpu_mat.set_shader_parameter("gpu_tile", tile_size)
+	_gpu_mat.set_shader_parameter("gpu_cam_cell", Vector2(99999.0, 99999.0))
+	_mats.append(_gpu_mat)
+	_gpu_perm_tex = _gpu_make_perm_tex()
+	_gpu_mat.set_shader_parameter("gpu_perm_tex", _gpu_perm_tex)
+	# 固定实例池：40k 个恒等变换（着色器不读 MODEL_MATRIX，但引擎仍会乘它，
+	# 所以必须是单位矩阵；缓冲启动时上传一次）。
+	_gpu_mm = MultiMesh.new()
+	_gpu_mm.transform_format = MultiMesh.TRANSFORM_3D
+	_gpu_mm.use_custom_data = true
+	_gpu_mm.mesh = _tier_mesh(0)
+	_gpu_mm.instance_count = GPU_RING_POOL
+	var buf := PackedFloat32Array()
+	buf.resize(GPU_RING_POOL * FLOATS_PER)
+	for i in range(GPU_RING_POOL):
+		var o: int = i * FLOATS_PER
+		buf[o] = 1.0          # row0.x = basis.x.x
+		buf[o + 5] = 1.0      # row1.y = basis.y.y
+		buf[o + 10] = 1.0     # row2.z = basis.z.z
+	_gpu_mm.buffer = buf
+	_gpu_mm.visible_instance_count = GPU_RING_POOL
+	_gpu_node = MultiMeshInstance3D.new()
+	_gpu_node.name = "Tier0_GPU"
+	_gpu_node.multimesh = _gpu_mm
+	_gpu_node.material_override = _gpu_mat
+	_gpu_node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# 所有实例矩阵都在原点（位置由着色器算），AABB 给大包住整片地形，避免被整块剔掉。
+	_gpu_node.custom_aabb = AABB(Vector3(-1.0e6, -1.0e5, -1.0e6), Vector3(2.0e6, 2.0e5, 2.0e6))
+	_gpu_node.visible = false
+	add_child(_gpu_node)
+	_gpu_dense_mutex = Mutex.new()
+	_gpu_dense_sem = Semaphore.new()
+	_gpu_dense_thread = Thread.new()
+	_gpu_dense_thread.start(Callable(self, "_gpu_dense_loop"))
+	_gpu_ready = false
+
+
+func _gpu_make_perm_tex() -> ImageTexture:
+	var arr := PackedFloat32Array()
+	arr.resize(MAX_PER_CELL * QUOTA_PERM_COUNT * 4)
+	for p in range(QUOTA_PERM_COUNT):
+		var perm: PackedInt32Array = _quota_perms[p]
+		for i in range(MAX_PER_CELL):
+			var o: int = (p * MAX_PER_CELL + i) * 4
+			arr[o] = float(perm[i])
+			arr[o + 3] = 1.0
+	var img: Image = Image.create_from_data(MAX_PER_CELL, QUOTA_PERM_COUNT, false,
+			Image.FORMAT_RGBAF, arr.to_byte_array())
+	return ImageTexture.create_from_image(img)
+
+
+func _gpu_dense_compute(cell: Vector2i, wseed: int) -> int:
+	var gd: float = float(CoverageField.sample(cell.x, cell.y, wseed)["grass_density"])
+	return clampi(roundi(gd * float(MAX_PER_CELL)), 0, MAX_PER_CELL)
+
+
+## 密度线程：按当前相机格预取 9×9 邻域（由近到远）。相机跨格会更新 target，
+## 线程在一个格算完后立刻发现并切到新 target；已算过的格直接跳过。
+func _gpu_dense_loop() -> void:
+	while true:
+		_gpu_dense_sem.wait()
+		while true:
+			_gpu_dense_mutex.lock()
+			if _gpu_dense_quit:
+				_gpu_dense_mutex.unlock()
+				return
+			var target: Vector2i = _gpu_dense_target
+			var wseed: int = _gpu_dense_seed
+			_gpu_dense_mutex.unlock()
+			if target.x == 99999:
+				break
+			var abort: bool = false
+			for layer in range(0, GPU_PREFETCH + 1):
+				if abort:
+					break
+				for dz in range(-layer, layer + 1):
+					if abort:
+						break
+					for dx in range(-layer, layer + 1):
+						if maxi(absi(dx), absi(dz)) != layer:
+							continue
+						var cell: Vector2i = target + Vector2i(dx, dz)
+						_gpu_dense_mutex.lock()
+						if _gpu_dense_quit:
+							_gpu_dense_mutex.unlock()
+							return
+						if _gpu_dense_target != target or _gpu_dense_seed != wseed:
+							_gpu_dense_mutex.unlock()
+							abort = true
+							break
+						var have: bool = _gpu_dense_cells.has(cell)
+						_gpu_dense_mutex.unlock()
+						if have:
+							continue
+						var n0: int = _gpu_dense_compute(cell, wseed)
+						_gpu_dense_mutex.lock()
+						if _gpu_dense_target == target and _gpu_dense_seed == wseed:
+							_gpu_dense_cells[cell] = n0
+							_gpu_dense_version += 1
+						else:
+							abort = true
+						_gpu_dense_mutex.unlock()
+						if abort:
+							break
+				# 外层 dz 循环的 abort 检查在下一轮开头处理
+			if abort:
+				continue        # 新 target 已到：立刻重来，不用等 sem
+			break               # 当前 9×9 已齐：睡到 target 再变
+
+
+func _gpu_post_dense(c: Vector2i, wseed: int) -> void:
+	if _gpu_dense_mutex == null:
+		return
+	var need: bool = false
+	_gpu_dense_mutex.lock()
+	if _gpu_dense_target != c or _gpu_dense_seed != wseed:
+		need = true
+		_gpu_dense_target = c
+		_gpu_dense_seed = wseed
+		# 剪掉离新 target 太远的旧格，字典大小保持在 ~百格量级。
+		for k: Vector2i in _gpu_dense_cells.keys():
+			if maxi(absi(k.x - c.x), absi(k.y - c.y)) > GPU_PREFETCH + 8:
+				_gpu_dense_cells.erase(k)
+	_gpu_dense_mutex.unlock()
+	if need:
+		_gpu_dense_sem.post()
+
+
+## 主线程每帧：相机格变化就更新 target 与 uniform；环带纹理在跨格或有缺失格补齐时重建（400B）。
+func _gpu_step(c: Vector2i, _focus: Vector3) -> void:
+	if _gpu_dense_mutex == null:
+		return
+	var wseed: int = 0
+	if world != null and is_instance_valid(world):
+		wseed = int(world.seed)
+	if c != _gpu_cam_cell or wseed != _gpu_dense_seed:
+		_gpu_cam_cell = c
+		_gpu_post_dense(c, wseed)
+	if c != _gpu_ring_origin or (_gpu_ring_missing > 0 and _gpu_dense_version != _gpu_ring_version):
+		_gpu_build_ring_tex(c)
+
+
+func _gpu_build_ring_tex(c: Vector2i) -> void:
+	var vals := PackedInt32Array()
+	vals.resize(GPU_RING_CELLS)
+	var unknown: int = 0
+	_gpu_dense_mutex.lock()
+	for idx in range(GPU_RING_CELLS):
+		var dx: int = idx % GPU_RING_SIDE - GPU_RING_RADIUS
+		var dz: int = idx / GPU_RING_SIDE - GPU_RING_RADIUS
+		var cell: Vector2i = c + Vector2i(dx, dz)
+		if _gpu_dense_cells.has(cell):
+			vals[idx] = int(_gpu_dense_cells[cell])
+		else:
+			vals[idx] = -1
+			unknown += 1
+	var ver: int = _gpu_dense_version
+	_gpu_dense_mutex.unlock()
+	# 还没算到的格先用邻格均值过渡（首帧不会出现空洞；精确值几毫秒后到达即替换）。
+	var guard: int = 0
+	var left: int = unknown
+	while left > 0 and guard < 8:
+		guard += 1
+		var changed: bool = false
+		for idx in range(GPU_RING_CELLS):
+			if vals[idx] >= 0:
+				continue
+			var dx: int = idx % GPU_RING_SIDE - GPU_RING_RADIUS
+			var dz: int = idx / GPU_RING_SIDE - GPU_RING_RADIUS
+			var sum: int = 0
+			var cnt: int = 0
+			for off: Vector2i in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
+				var nx: int = dx + off.x
+				var nz: int = dz + off.y
+				if nx < -GPU_RING_RADIUS or nx > GPU_RING_RADIUS \
+						or nz < -GPU_RING_RADIUS or nz > GPU_RING_RADIUS:
+					continue
+				var v: int = vals[(nz + GPU_RING_RADIUS) * GPU_RING_SIDE + (nx + GPU_RING_RADIUS)]
+				if v >= 0:
+					sum += v
+					cnt += 1
+			if cnt > 0:
+				vals[idx] = int(roundi(float(sum) / float(cnt)))
+				left -= 1
+				changed = true
+		if not changed:
+			break
+	var sum_all: int = 0
+	var arr := PackedFloat32Array()
+	arr.resize(GPU_RING_CELLS * 4)
+	for idx in range(GPU_RING_CELLS):
+		var n0: int = vals[idx]
+		if n0 < 0:
+			n0 = MAX_PER_CELL     # 极端兜底：满额显示，很快被精确值替换
+		arr[idx * 4] = float(n0)
+		arr[idx * 4 + 3] = 1.0
+		sum_all += n0
+	var img: Image = Image.create_from_data(GPU_RING_SIDE, GPU_RING_SIDE, false,
+			Image.FORMAT_RGBAF, arr.to_byte_array())
+	if _gpu_ring_tex == null:
+		_gpu_ring_tex = ImageTexture.create_from_image(img)
+		_gpu_mat.set_shader_parameter("gpu_ring_tex", _gpu_ring_tex)
+	else:
+		_gpu_ring_tex.update(img)
+	_gpu_mat.set_shader_parameter("gpu_cam_cell", Vector2(float(c.x), float(c.y)))
+	_gpu_ring_origin = c
+	_gpu_ring_version = ver
+	_gpu_ring_missing = unknown
+	_gpu_ring_instances = sum_all
+
+
+## 网格线程（WorkerThreadPool）内调用：把 65×65 高度/法线/生长格拼成 RGBAF 平铺浮点。
+## 主线程等任务完成后取回上传，worker 自己绝不碰 GPU 资源。
+func _gpu_pack_grid_payload() -> void:
+	var n: int = _hg_cur_n
+	if n < 2 or _hg_data.size() < n * n * 3:
+		return
+	var out := PackedFloat32Array()
+	out.resize(n * n * 4)
+	var src: PackedFloat32Array = _hg_data
+	var rg: PackedFloat32Array = _rg_data
+	var has_rg: bool = rg.size() >= n * n
+	for i in range(n * n):
+		var o: int = i * 4
+		out[o] = src[i * 3]
+		out[o + 1] = src[i * 3 + 1]
+		out[o + 2] = src[i * 3 + 2]
+		out[o + 3] = rg[i] if has_rg else 1.0
+	_gpu_grid_payload = out
+	_gpu_grid_payload_n = n
+	_gpu_grid_payload_rect = terrain_rect
+
+
+## 主线程：网格任务刚结束时调用（已 wait_for_task_completion，无数据竞争）。
+func _gpu_upload_grid() -> void:
+	if not _gpu_on:
+		return
+	var n: int = _gpu_grid_payload_n
+	if n < 2 or _gpu_grid_payload.size() != n * n * 4:
+		return
+	var img: Image = Image.create_from_data(n, n, false, Image.FORMAT_RGBAF,
+			_gpu_grid_payload.to_byte_array())
+	if _gpu_grid_tex == null:
+		_gpu_grid_tex = ImageTexture.create_from_image(img)
+		_gpu_mat.set_shader_parameter("gpu_grid_tex", _gpu_grid_tex)
+	else:
+		_gpu_grid_tex.update(img)
+	var rect: Rect2 = _gpu_grid_payload_rect
+	var size_x: float = maxf(rect.size.x, 0.001)
+	var size_y: float = maxf(rect.size.y, 0.001)
+	_gpu_mat.set_shader_parameter("gpu_grid_origin", rect.position)
+	_gpu_mat.set_shader_parameter("gpu_grid_inv",
+			Vector2(float(n - 1) / size_x, float(n - 1) / size_y))
+	_gpu_mat.set_shader_parameter("gpu_grid_n", float(n))
+	_gpu_grid_rect = rect
+	_gpu_grid_tex_n = n
+	_gpu_ready = true
+	_gpu_check_visible()
+
+
+func _gpu_grid_covers(cell: Vector2i) -> bool:
+	if _gpu_grid_rect.size.x <= 0.0 or _gpu_grid_tex_n < 2:
+		return false
+	# 留 3 格余量：保证该格 5×5 环带的邻居也落在网格矩形内（边缘钳位误差远离相机）。
+	var p := Vector2((float(cell.x) + 0.5) * tile_size, (float(cell.y) + 0.5) * tile_size)
+	return _gpu_grid_rect.grow(-tile_size * 3.0).has_point(p)
+
+
+func _gpu_check_visible() -> void:
+	if _gpu_node != null:
+		_gpu_node.visible = _node_active and _gpu_ready
+
+
 func _process(_delta: float) -> void:
 	var pf: bool = profile_sections
 	var p0: int = Time.get_ticks_usec() if pf else 0
@@ -1961,7 +2331,11 @@ func _process(_delta: float) -> void:
 		var fwd: Vector3 = (-cam.global_transform.basis.z).normalized()
 		turned = rad_to_deg(fwd.angle_to(_last_cull_fwd)) > cull_rotation_deg
 	# 急件通道先跑：脚下一圈永远按相机实时位置补齐，不等整轮重建。
-	_near_step(focus)
+	# GPU 档：tier0 由常驻环带接管，这里只更新相机格/环带配额纹理。
+	if _gpu_on:
+		_gpu_step(c, focus)
+	else:
+		_near_step(focus)
 	var p1: int = Time.get_ticks_usec() if pf else 0
 	if (c != _center or turned) and not _busy:
 		_start_rebuild(c, focus)
@@ -1981,6 +2355,7 @@ func _process(_delta: float) -> void:
 					WorkerThreadPool.wait_for_task_completion(_grid_id)
 					_grid_ms = Time.get_ticks_msec() - _build_start_ms
 					_grid_id = -1
+					_gpu_upload_grid()
 				var ta1: int = Time.get_ticks_usec() if pf else 0
 				_after_release()
 				if pf:
@@ -2009,11 +2384,14 @@ func _process(_delta: float) -> void:
 		if pf and Time.get_ticks_usec() - tb0 > 15000:
 			print("BUSY_SLOW total=%.1f %s" % [float(Time.get_ticks_usec() - tb0) / 1000.0, tb_info])
 	var p3: int = Time.get_ticks_usec() if pf else 0
-	_near_collect()
+	if not _gpu_on:
+		_near_collect()
 	var p4: int = Time.get_ticks_usec() if pf else 0
-	_near_verify()
+	if not _gpu_on:
+		_near_verify()
 	var p5: int = Time.get_ticks_usec() if pf else 0
-	_near_flush()
+	if not _gpu_on:
+		_near_flush()
 	var p6: int = Time.get_ticks_usec() if pf else 0
 	_flush_tiers()
 	var p7: int = Time.get_ticks_usec() if pf else 0
@@ -2037,6 +2415,13 @@ func _exit_tree() -> void:
 		_near_sem.post()
 		_near_thread.wait_to_finish()
 		_near_thread = null
+	if _gpu_dense_thread != null and _gpu_dense_thread.is_started():
+		_gpu_dense_mutex.lock()
+		_gpu_dense_quit = true
+		_gpu_dense_mutex.unlock()
+		_gpu_dense_sem.post()
+		_gpu_dense_thread.wait_to_finish()
+		_gpu_dense_thread = null
 	_phase = 0
 	_busy = false
 
@@ -2071,16 +2456,33 @@ func apply_theme(theme_name: String) -> void:
 
 
 func set_active(active: bool) -> void:
+	_node_active = active
 	set_process(active)
 	for node: MultiMeshInstance3D in _nodes:
 		node.visible = active
 	if _near_node != null:
 		_near_node.visible = active
+	_gpu_check_visible()
 
 
-## 某一格「清晰草是否已上传」的比例（近景层 + 整轮 tier0 两处都算）。
+## 某一格「清晰草是否已上传」的比例（GPU 常驻环带 / 近景层 / 整轮 tier0 三处都算）。
 ## 供诊断工具用，别让「脚下就绪率」的口径只盯着整轮那一套。
 func ready_ratio(cell: Vector2i) -> float:
+	if _gpu_on:
+		if not _gpu_ready or _gpu_grid_rect.size.x <= 0.0:
+			return -1.0
+		if _gpu_ring_origin != _gpu_cam_cell or _gpu_ring_origin.x == 99999:
+			return -1.0
+		if absi(cell.x - _gpu_cam_cell.x) > GPU_RING_RADIUS \
+				or absi(cell.y - _gpu_cam_cell.y) > GPU_RING_RADIUS:
+			return -1.0
+		if not _gpu_grid_covers(cell):
+			return -1.0
+		# 密度 n0 已由后台精确算出才算就绪（过渡填充值不算）。
+		_gpu_dense_mutex.lock()
+		var have: bool = _gpu_dense_cells.has(cell)
+		_gpu_dense_mutex.unlock()
+		return 1.0 if have else -1.0
 	if _near_slots.has(cell):
 		# 整块提交：打包线程产出后主线程同一帧 _near_flush 就推上去；
 		# 没有「入队没搬」的逐株中间态。
@@ -2092,6 +2494,8 @@ func ready_ratio(cell: Vector2i) -> float:
 
 ## 近景层当前的实例数。
 func near_instance_count() -> int:
+	if _gpu_on:
+		return _gpu_ring_instances
 	var n: int = 0
 	for v: Variant in _near_slots.values():
 		n += (v as PackedFloat32Array).size() / FLOATS_PER
@@ -2099,18 +2503,22 @@ func near_instance_count() -> int:
 
 
 func stats() -> Dictionary:
+	var gpu_n: int = _gpu_ring_instances
 	return {
 		# total 要把近景层算进来，否则 HUD / 验收会误报「总株数掉了」
 		"total": _total + near_instance_count(),
 		"near_instances": near_instance_count(),
-		"tiers": [_mm[0].visible_instance_count, _mm[1].visible_instance_count,
+		# GPU 档：tiers[0]/packed[0] 报常驻环带在显的株数（与其余三档同口径：已上屏）。
+		"tiers": [gpu_n if _gpu_on else _mm[0].visible_instance_count,
+			_mm[1].visible_instance_count,
 			_mm[2].visible_instance_count, _mm[3].visible_instance_count],
 		"busy": _busy,
 		# 0 idle / 1 网格+归还 / 2 worker / 3 合并（分帧落位）
 		"phase": _phase,
 		"merge_frames": _merge_frames,
 		"merge_ms": _merge_ms,
-		"packed": [_tier_write[0], _tier_write[1], _tier_write[2], _tier_write[3]],
+		"packed": [gpu_n if _gpu_on else _tier_write[0], _tier_write[1],
+			_tier_write[2], _tier_write[3]],
 		"build_ms": _last_ms,
 		"generation": _gen,
 		"cells": _build_cells.size(),
@@ -2144,14 +2552,21 @@ func stats() -> Dictionary:
 		int(_tier_dirty[2]), int(_tier_dirty[3])],
 	"flush_ms": float(_flush_us) / 1000.0,
 	# 近景层
-	"near_cells": _near_cells.size(),
+	"near_cells": GPU_RING_CELLS if _gpu_on else _near_cells.size(),
 	"near_slots_cells": _near_slots.size(),
-	"near_write": _near_write,
-	"near_cap": _near_cap,
-	"near_visible": _near_mm.visible_instance_count if _near_mm != null else 0,
+	"near_write": gpu_n if _gpu_on else _near_write,
+	"near_cap": GPU_RING_POOL if _gpu_on else _near_cap,
+	"near_visible": gpu_n if _gpu_on else (_near_mm.visible_instance_count if _near_mm != null else 0),
 	"near_built": _near_built,
 	"near_ms": _near_ms,
 	"near_urgent": _near_waiting.size(),
 	"near_fail": _near_fail,
 	"near_center": _near_center,
+	# P10 GPU 常驻环带诊断
+	"gpu_tier0": _gpu_on,
+	"gpu_ready": _gpu_ready,
+	"gpu_ring_inst": _gpu_ring_instances,
+	"gpu_ring_missing": _gpu_ring_missing,
+	"gpu_cam_cell": _gpu_cam_cell,
+	"gpu_pool": GPU_RING_POOL,
 }

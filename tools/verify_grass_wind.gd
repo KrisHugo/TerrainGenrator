@@ -105,8 +105,18 @@ func _initialize() -> void:
 		var trimmed: String = ln.strip_edges()
 		if not trimmed.begins_with("//"):
 			code += ln + "\n"
-	_check(not code.contains("INSTANCE_ID"), "no_instance_id", "代码未使用 INSTANCE_ID 作相位")
-	_check(code.contains("INSTANCE_CUSTOM.r * TAU"), "world_hash_phase", "相位来自烘焙的世界格 hash")
+	# P10：GPU 常驻档用 INSTANCE_ID 仅作（格偏移, 格内槽位 k）索引，相位不得直接取实例序号：
+	# 非 GPU 档读烘焙在 INSTANCE_CUSTOM.r 的世界格 hash；GPU 档由世界格 hash 现算。
+	var id_phase: bool = false
+	for ln: String in code.split("\n"):
+		var l: String = ln.strip_edges()
+		if l.contains("phase") and l.contains("INSTANCE_ID"):
+			id_phase = true
+	_check(not id_phase, "no_instance_id", "相位未直接使用 INSTANCE_ID（GPU 档只用它做槽位索引）")
+	_check(code.contains("float phase = phase_r * TAU;") \
+			and code.contains("float phase_r = INSTANCE_CUSTOM.r;") \
+			and code.contains("phase_r = gpu_hash2(kx + 5, kz * 13, gpu_seed + 25)"),
+			"world_hash_phase", "相位来自烘焙的世界格 hash（GPU 档按世界格 hash 现算）")
 
 	# 避坑 4：位移写在 vertex() 中（shadow pass 自动同步），无 AT_LIGHT_PASS 排除
 	_check(src.find("VERTEX += (vec4(wind_world") > src.find("void vertex()"),
