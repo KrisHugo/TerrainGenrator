@@ -269,7 +269,12 @@ func _process(_delta: float) -> bool:
 	var step_s: float = clampf(dt_ms / 1000.0, 0.0, 0.5)
 	_travelled += _speed * step_s
 	_pos = Vector3(SPAWN.x + _dir.x * _travelled, _pos.y, SPAWN.z + _dir.z * _travelled)
-	_pos.y = maxf(_world.ground_height(_pos.x, _pos.z), _world.sea) + 1.8
+	# 工具自身每帧也别调解析 ground_height()（一次约 1.1ms，会污染被测帧时）：
+	# 优先用 O(1) 网格高度缓存，未覆盖再退回解析。
+	var gh: float = _world.ring_height_at(_pos.x, _pos.z)
+	if is_nan(gh):
+		gh = _world.ground_height(_pos.x, _pos.z)
+	_pos.y = maxf(gh, _world.sea) + 1.8
 	_player.global_position = _pos
 	_world.center = Vector2(_pos.x, _pos.z)
 	_world.recentre()

@@ -46,6 +46,10 @@ var ring_defs_high: Array = []
 var center_snap: float = 22.5
 ## 诊断用：true 时每次整批切环打印各段耗时（默认关）。
 var profile_apply: bool = false
+var _pa_tex_us: int = 0
+var _pa_col_us: int = 0
+var _depth_task: int = -1
+var _depth_result: Dictionary = {}
 
 static func snapped_center(c: Vector2, snap: float) -> Vector2:
 	return Vector2(roundf(c.x / snap) * snap,
@@ -289,6 +293,9 @@ func _exit_tree() -> void:
 ## 等本节点提交的所有线程池任务结束。只等待「还没被 wait 过」的 id：
 ## 每个任务收尾时都会把自己那个字段置 -1，所以这里不会重复 wait。
 func _wait_owned_tasks() -> void:
+	if _depth_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_depth_task)
+		_depth_task = -1
 	if _decor_task >= 0:
 		WorkerThreadPool.wait_for_task_completion(_decor_task)
 		_decor_task = -1
@@ -346,14 +353,36 @@ func _apply_water_theme(mat: ShaderMaterial) -> void:
 func _rebuild_depth_texture() -> void:
 	if is_nan(_center_committed.x) or _depth_rings.is_empty():
 		return
-	# 96×96=9216 个采样点，原来逐点调 _sample_ring_height（每次 for in [0,1]
-	# 分配数组 + 字典 get 带默认值），主线程要 55ms。这里把两环的网格描述、
-	# 列/行映射表全部预计算成 packed 数组，内层只剩数组下标与 lerp，
-	# 且直接拼浮点数组交给 Image 一次性创建，省去 9216 次 set_pixel。
+	# 96×96 插值约 4ms，原本同步跑在主线程切环帧里；现在扔给工作线程，
+	# 主线程只留一次 96×96 纹理上传（下一帧取回）。快照里的环是字典+packed 数组，
+	# _apply_ring 每次都整条替换、不原地改写，所以 worker 读到的是稳定副本。
+	if _depth_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_depth_task)
+		_depth_task = -1
+	var snap: Dictionary = {
+		"cx": _center_committed.x, "cz": _center_committed.y,
+		"half": float(ToonStyle.SHADER_PARAMS["depth_half"]),
+		"rings": _depth_rings.duplicate(),
+		"out": PackedFloat32Array(),
+	}
+	_depth_result = snap
+	_depth_task = WorkerThreadPool.add_task(
+			Callable(self, "_depth_build_task").bind(snap), true, "terrain_depth_tex")
+
+
+func _depth_build_task(snap: Dictionary) -> void:
+	snap["out"] = _depth_build(snap)
+
+
+## 96×96 深度纹理像素（行主序 RGBAF 平铺浮点）：先把两环的列/行映射表预计算成
+## packed 数组，内层只剩数组下标 + lerp。原来逐点调 _sample_ring_height
+## （每次 for in [0,1] 分配数组 + 字典 get 带默认值）+ set_pixel 要 55ms。
+static func _depth_build(snap: Dictionary) -> PackedFloat32Array:
 	var n_px: int = DEPTH_TEX_SIZE
-	var half: float = float(ToonStyle.SHADER_PARAMS["depth_half"])
-	var cx: float = _center_committed.x
-	var cz: float = _center_committed.y
+	var half: float = float(snap["half"])
+	var cx: float = float(snap["cx"])
+	var cz: float = float(snap["cz"])
+	var rings: Dictionary = snap["rings"]
 	var inv_span: float = 2.0 * half / float(n_px - 1)
 	var wx_arr := PackedFloat32Array()
 	wx_arr.resize(n_px)
@@ -370,7 +399,7 @@ func _rebuild_depth_texture() -> void:
 	# 两环各自的采样表：列/行索引 + 权重 + 是否落在该环矩形内。
 	var descs: Array = []
 	for idx: int in [0, 1]:
-		var src: Dictionary = _depth_rings.get(idx, {})
+		var src: Dictionary = rings.get(idx, {})
 		if src.is_empty():
 			descs.append(null)
 			continue
@@ -498,9 +527,25 @@ func _rebuild_depth_texture() -> void:
 			out[o + 2] = 0.0
 			out[o + 3] = 1.0
 			o += 4
-	var img: Image = Image.create_from_data(n_px, n_px, false, Image.FORMAT_RGBAF, out.to_byte_array())
-	# P1-3：原地更新同一张纹理。recentre 每次 create_from_image 都会新建 GPU
-	# 纹理对象并重绑 shader，96×96 虽小却是每次跨格必付的固定开销。
+	return out
+
+
+## 主线程取回算好的深度图并原地更新纹理（一帧 96×96 上传，开销可忽略）。
+func _poll_depth_texture() -> void:
+	if _depth_task < 0:
+		return
+	if not WorkerThreadPool.is_task_completed(_depth_task):
+		return
+	WorkerThreadPool.wait_for_task_completion(_depth_task)
+	_depth_task = -1
+	var out: Variant = _depth_result.get("out")
+	_depth_result = {}
+	if out == null or (out as PackedFloat32Array).is_empty():
+		return
+	var n_px: int = DEPTH_TEX_SIZE
+	var img: Image = Image.create_from_data(n_px, n_px, false, Image.FORMAT_RGBAF,
+			(out as PackedFloat32Array).to_byte_array())
+	# P1-3：原地更新同一张纹理，避免重建 GPU 纹理对象并重绑 shader。
 	if _depth_tex != null \
 			and _depth_tex.get_width() == DEPTH_TEX_SIZE \
 			and _depth_tex.get_height() == DEPTH_TEX_SIZE:
@@ -1769,6 +1814,8 @@ func _process(delta: float) -> void:
 	_poll_field_upload(2)
 	# P7：装饰重建分帧上传（后台算、主线程小批量写），避免 recentre 时卡住玩家。
 	_poll_decor_result()
+	# 水面海底深度图：工作线程算完整张图后主线程只上传一次。
+	_poll_depth_texture()
 	if not _decor_busy:
 		_apply_decor_budget(2500)
 	var now: float = Time.get_ticks_msec() * 0.001
@@ -1869,6 +1916,8 @@ func _process(delta: float) -> void:
 				break
 		if batch_ok:
 			var ta: int = Time.get_ticks_usec()
+			_pa_tex_us = 0
+			_pa_col_us = 0
 			for i in range(_rings.size()):
 				_apply_ring(i, _pending_data[i] as Dictionary)
 			var tb: int = Time.get_ticks_usec()
@@ -1882,9 +1931,11 @@ func _process(delta: float) -> void:
 			_retire_old_rings()
 			_flush_pending_mode()
 			var te: int = Time.get_ticks_usec()
+			_apply_frame = Engine.get_process_frames()
 			if profile_apply:
-				print("WORLD_APPLY rings=%.1f depth=%.1f decorfield=%.1f retire=%.1f total=%.1f" % [
-					float(tb - ta) / 1000.0, float(tc - tb) / 1000.0,
+				print("WORLD_APPLY rings=%.1f (tex=%.1f col=%.1f) depth=%.1f decorfield=%.1f retire=%.1f total=%.1f" % [
+					float(tb - ta) / 1000.0, float(_pa_tex_us) / 1000.0,
+					float(_pa_col_us) / 1000.0, float(tc - tb) / 1000.0,
 					float(td - tc) / 1000.0, float(te - td) / 1000.0,
 					float(te - ta) / 1000.0])
 	recentre()
@@ -1894,28 +1945,46 @@ func _process(delta: float) -> void:
 
 ## 按相机【离地高度】而不是绝对海拔降档：走在 5000m 雪山上依然是近景档，
 ## 只有真正飞离地形时才把近环合并成粗网格。滞回区间防止阈值附近反复重建。
+var _lod_check_ms: int = 0
+## 最近一次整批切环发生在这帧（Engine.get_process_frames()）：草层据此错开整块上传，
+## 避免切环 5ms 与 6MB 缓冲上传 5ms 叠在同一帧造成 20ms+ 的可见顿挫。
+var _apply_frame: int = -1
+
+
+## 高度档位检查：阈值是 700/1200/2800/4000m 的粗分档（带回差），
+## 每 0.2s 查一次足够；原来每帧调解析 ground_height()（约 1.3ms/帧）。
 func _update_height_lod() -> void:
 	if not use_lod:
 		return
-	var cam: Camera3D = get_viewport().get_camera_3d()
-	if cam == null:
-		return
-	var cp: Vector3 = cam.global_position
-	var alt: float = cp.y - ground_height(cp.x, cp.z)
-	var target: int = lod_mode
-	if lod_mode == 0:
-		if alt > alt_enter_mid:
-			target = 1
-	elif lod_mode == 1:
-		if alt > alt_enter_high:
-			target = 2
-		elif alt < alt_exit_mid:
-			target = 0
-	else:
-		if alt < alt_exit_high:
-			target = 1
-	if target != lod_mode:
-		_pending_mode = target
+	var now_ms: int = Time.get_ticks_msec()
+	if now_ms - _lod_check_ms >= 200:
+		_lod_check_ms = now_ms
+		var cam: Camera3D = get_viewport().get_camera_3d()
+		if cam != null:
+			var cp: Vector3 = cam.global_position
+			# 先用已生成地形网格的 O(1) 高度缓存（与渲染/碰撞面同源）；
+			# 相机飞出 P0/P1 覆盖范围时再退回解析函数。
+			var g: float = ring_height_at(cp.x, cp.z)
+			if is_nan(g):
+				g = ground_height(cp.x, cp.z)
+			else:
+				g = maxf(g, sea)
+			var alt: float = cp.y - g
+			var target: int = lod_mode
+			if lod_mode == 0:
+				if alt > alt_enter_mid:
+					target = 1
+			elif lod_mode == 1:
+				if alt > alt_enter_high:
+					target = 2
+				elif alt < alt_exit_mid:
+					target = 0
+			else:
+				if alt < alt_exit_high:
+					target = 1
+			if target != lod_mode:
+				_pending_mode = target
+	# 换档是否可执行每帧检查（纯字典查询，便宜）；实际切换要等所有环空闲。
 	_flush_pending_mode()
 
 
@@ -2482,6 +2551,7 @@ static func _update_displace_aabb(mesh: ArrayMesh, disp: PackedFloat32Array, d: 
 
 
 func _apply_ring(index: int, data: Dictionary) -> void:
+	var _t_a: int = Time.get_ticks_usec() if profile_apply else 0
 	var r: Dictionary = _rings[index]
 	var node: MeshInstance3D = r["node"]
 	# 网格真正上屏时才切换中心，与渲染状态保持一致。
@@ -2567,8 +2637,13 @@ func _apply_ring(index: int, data: Dictionary) -> void:
 	# 只给 P0/L0/L1 建碰撞：远处环带单个三角面跨度数公里，
 	# 加入物理既无行走意义也会拖慢 broadphase。
 	if int(r["def"][3]) > 2:
+		if profile_apply:
+			_pa_tex_us += Time.get_ticks_usec() - _t_a
 		_generation_count += 1
 		return
+	var _t_b: int = Time.get_ticks_usec() if profile_apply else 0
+	if profile_apply:
+		_pa_tex_us += _t_b - _t_a
 
 	# 每环一个静态刚体，碰撞面 = 渲染面。角色由 move_and_slide 在真实
 	# 三角形上行走，陡坡也能爬；湖面 / 海面另用水平碰撞面。
@@ -2582,10 +2657,14 @@ func _apply_ring(index: int, data: Dictionary) -> void:
 		cs = CollisionShape3D.new()
 		cs.name = "Shape"
 		body.add_child(cs)
-	var concave: ConcavePolygonShape3D = ConcavePolygonShape3D.new()
-	concave.backface_collision = true
+	# 原地复用同一个 ConcavePolygonShape3D：每 0.4~0.9s 跨格都新建形状对象
+	# 会重新分配 + 通知物理服务器换 shape（实测 3 环共约 4ms 主线程）。
+	var concave: ConcavePolygonShape3D = cs.shape as ConcavePolygonShape3D
+	if concave == null:
+		concave = ConcavePolygonShape3D.new()
+		concave.backface_collision = true
+		cs.shape = concave
 	concave.set_faces(data["lfaces"] if use_disp else data["faces"])
-	cs.shape = concave
 
 	var wnode: MeshInstance3D = node.get_node_or_null("LakeSurface") as MeshInstance3D
 	if wnode == null:
@@ -2605,6 +2684,8 @@ func _apply_ring(index: int, data: Dictionary) -> void:
 		wmesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, wa)
 		wnode.mesh = wmesh
 
+	if profile_apply:
+		_pa_col_us += Time.get_ticks_usec() - _t_b
 	_generation_count += 1
 
 

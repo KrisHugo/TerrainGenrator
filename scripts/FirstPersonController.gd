@@ -130,7 +130,6 @@ func _physics_process(delta: float) -> void:
 			vertical -= 1.0
 		velocity = wish * speed + Vector3.UP * vertical * speed
 		move_and_slide()
-		_last_ground = world.ground_height(global_position.x, global_position.z)
 	else:
 		velocity.x = wish.x * speed
 		velocity.z = wish.z * speed
@@ -147,11 +146,13 @@ func _physics_process(delta: float) -> void:
 		#  · 有地面碰撞（is_on_floor）时，完全信任 move_and_slide 的碰撞结果；
 		#  · 只有悬空且脚底严重陷进地形（>2m）时才用解析高度救援，且只纠一次；
 		#  · HUD 坡度取碰撞法线，玩家能直接看到脚下的可走角度。
-		var ground: float = world.ground_height(global_position.x, global_position.z)
-		if not is_on_floor() and velocity.y <= 0.0 and global_position.y < ground - 2.0:
-			global_position.y = ground + 0.05
-			velocity.y = 0.0
-		_last_ground = ground
+		# 解析高度 ground_height() 一次约 1.3ms：正常站在地面时不再每个物理帧调用，
+		# 只有下落途中（velocity.y<=0 且离地）才查，保底行为不变。
+		if not is_on_floor() and velocity.y <= 0.0:
+			var ground: float = world.ground_height(global_position.x, global_position.z)
+			if global_position.y < ground - 2.0:
+				global_position.y = ground + 0.05
+				velocity.y = 0.0
 		_update_slope()
 
 	world.center = Vector2(global_position.x, global_position.z)
@@ -163,7 +164,11 @@ func _physics_process(delta: float) -> void:
 
 
 ## 脚下坡度：优先取真实碰撞法线，退化时用解析高度有限差分。
+## 只在落地时更新：悬空/飞行没有可走性可言，原来在空中每个物理帧还跑
+## 4 次 ground_height()（约 5ms/tick），直接把帧率拖垮。
 func _update_slope() -> void:
+	if not is_on_floor():
+		return
 	var n: Vector3 = Vector3.UP
 	var floor_ok: bool = false
 	var count: int = get_slide_collision_count()
@@ -192,6 +197,14 @@ func position_info() -> String:
 	var st: Dictionary = world.stats()
 	var c: Vector2 = st["center_cell"]
 	var slope_txt: String = ("坡度 %.0f° %s" % [_slope_deg, "可走" if _walkable else "过陡"]) if not flying else "飞行"
+	# 脚下地面高度只在 HUD 刷新（5Hz）时算：优先用已生成网格的 O(1) 高度缓存，
+	# 不再每个物理帧解析求值。
+	var g: float = world.ring_height_at(global_position.x, global_position.z)
+	if is_nan(g):
+		g = world.ground_height(global_position.x, global_position.z)
+	else:
+		g = maxf(g, world.sea)
+	_last_ground = g
 	return "位置 (%.0f, %.0f) m  格 (%.0f, %.0f)  地面 %.1f m  %s" % [
 		global_position.x, global_position.z, c.x, c.y,
 		_last_ground, slope_txt,

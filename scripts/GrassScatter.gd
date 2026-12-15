@@ -1648,6 +1648,11 @@ func _merge_finish() -> void:
 			" cap=", str(_tier_cap), " flush=", "%.2f" % (float(_flush_us) / 1000.0))
 
 
+func _world_applied_this_frame() -> bool:
+	return world != null and is_instance_valid(world) \
+			and int(world.get("_apply_frame")) == Engine.get_process_frames()
+
+
 ## 整块提交：每档每帧最多一次 `buffer =`，本质是一次 memcpy + 一次 AABB 更新。
 ## 没有队列、没有积压、没有「搬不完」——上一版卡在 5µs/株的逐实例接口上。
 ## tier0 先走（脚下清晰草），预算用尽就留到下一帧，反正一帧最多四块。
@@ -1659,6 +1664,10 @@ func _flush_tiers() -> void:
 	# 画面也不吃亏：缓冲没提交时显卡上还是上一轮的数据，草不会消失。
 	# 合并收尾那帧 _phase 已经回到 0，这里自然就提交一次。
 	if _phase == 3 or _phase == 1:
+		return
+	# 与地形整批切环错开一帧：切环主线程 5ms + 整档缓冲上传 5~7ms 叠在同一帧
+	# 就是冲刺时偶发的 20ms+ 顿挫；草延迟 16ms 上屏肉眼无感。
+	if _world_applied_this_frame():
 		return
 	var t0: int = Time.get_ticks_usec()
 	for tier in range(TIER_COUNT):
@@ -1675,6 +1684,8 @@ func _flush_tiers() -> void:
 ## append_array 拼成整块（主线程零逐株操作），再一次 `buffer =` 推给显卡。
 func _near_flush() -> void:
 	if not _near_dirty or _near_mm == null:
+		return
+	if _world_applied_this_frame():
 		return
 	var t0: int = Time.get_ticks_usec()
 	var pack := PackedFloat32Array()
