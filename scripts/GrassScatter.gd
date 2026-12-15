@@ -93,6 +93,9 @@ const QUOTA_PERM_COUNT: int = 4
 @export var near_fastlane: bool = true
 ## 急件半径（米，Chebyshev）。默认与 lod_near 相同，于是急件集合 == 清晰档集合。
 @export var near_radius_m: float = 15.0
+## 诊断用：true 时在 _process 里给各段计时，写进 _prof_sections（默认关，无开销）。
+@export var profile_sections: bool = false
+var _prof_sections: PackedInt32Array = PackedInt32Array()
 
 # 运行时注入
 var world: TerrainWorld = null
@@ -165,23 +168,23 @@ var _freed_out: int = 0
 # 近景急件状态
 var _near_center: Vector2i = Vector2i(99999, 99999)
 var _near_cells: Dictionary = {}          # 当前托管给近景层的 cell 集合
-var _near_slots: Dictionary = {}          # cell -> PackedInt32Array（近景层自己的槽位）
+## cell -> PackedFloat32Array（该格自己的行主序实例块，已按 MultiMesh buffer 布局排好）。
+## 主线程不做逐株搬运：打包线程直接产出这个布局，这里只存/删引用；
+## 提交时按 C 速度 append_array 拼成整块，一次 `buffer =` 推给显卡。
+var _near_slots: Dictionary = {}
 var _near_mm: MultiMesh = null
 var _near_node: MultiMeshInstance3D = null
-var _near_pack: PackedFloat32Array = PackedFloat32Array()
-var _near_free: PackedInt32Array = PackedInt32Array()
-var _near_write: int = 0
-var _near_cap: int = 48000
+var _near_write: int = 0                  # 上一次提交的实例数
+var _near_cap: int = 0                    # 已分配的实例容量（只增不减）
 var _near_mat: ShaderMaterial = null
-## 近景层待提交状态：整块 buffer 一次提交，所以只需要「有没有改过」+「哪些槽位还没提交」。
-var _near_job: Array = []                  # 待打包 [[cell, ...]]
+## 近景层待提交状态：整块 buffer 一次提交，所以只需要「有没有改过」。
+var _near_job: Array = []                  # 待打包 [cell, ...]
 var _near_task_job: Array = []
 var _near_task_out: Array = []
 var _near_task_id: int = -1
 var _near_waiting: Dictionary = {}
-var _near_ctx: Dictionary = {}              # 网格快照（打包线程用）
+var _near_t_ctx: Dictionary = {}            # 网格快照，跟 _near_t_in 一起在锁内交接
 var _near_dir: Vector2 = Vector2.ZERO      # 平滑后的行进方向（格坐标），用于预取
-var _near_pending: Dictionary = {}         # 槽位 -> true（判「已上传」的可信口径）
 var _near_dirty: bool = false
 var _near_flush_us: int = 0
 var _near_task_ms: float = 0.0
@@ -196,10 +199,6 @@ var _near_t_in: Array = []
 var _near_t_out: Array = []
 var _near_built: int = 0                  # 本次跨格新建/升档的 cell 数
 var _near_ms: float = 0.0                 # 急件本帧墙钟
-var _near_pack_us: int = 0                # 其中打包耗时（µs）
-var _near_gen_us: int = 0                 # 其中点集耗时（µs）
-var _near_free_us: int = 0                # 其中归还旧槽位耗时（µs）
-var _near_copy_us: int = 0                # 其中写缓冲耗时（µs）
 var _near_fail: int = 0                   # 生成失败/容量不足次数
 var _near_nocache: int = 0                # 连点集都没有、只能等整轮的次数
 var _near_applied: int = 0                # 真正建成（含 worker 回填）的格数
@@ -257,6 +256,9 @@ var _merge_i: int = 0
 var _merge_total: int = 0
 var _merge_frames: int = 0
 var _merge_us: int = 0
+var _merge_one_max_us: int = 0
+var _merge_prune_us: int = 0
+var _prune_max_us: int = 0
 var _prune_keys: Array = []
 var _prune_i: int = 0
 # 归还槽位也拆帧（phase 1 里藏在等网格线程的空档）
@@ -404,12 +406,13 @@ func _ready() -> void:
 	_near_mat = (_mats[0] as ShaderMaterial).duplicate()
 	_near_mat.set_shader_parameter("lod_tier", 0)
 	_mats.append(_near_mat)
-	_near_cap = mini(_near_cap, max_tier0)
+	# 近景缓冲自己按需长（只增不减）；每格自己的行主序块在 flush 时拼成整块提交。
+	_near_cap = 0
 	_near_mm = MultiMesh.new()
 	_near_mm.transform_format = MultiMesh.TRANSFORM_3D
 	_near_mm.use_custom_data = true
 	_near_mm.mesh = _tier_mesh(0)
-	_near_mm.instance_count = _near_cap
+	_near_mm.instance_count = 0
 	_near_mm.visible_instance_count = 0
 	_near_node = MultiMeshInstance3D.new()
 	_near_node.name = "Near_Feet"
@@ -417,8 +420,6 @@ func _ready() -> void:
 	_near_node.material_override = _near_mat
 	_near_node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(_near_node)
-	_near_pack.resize(_near_cap * FLOATS_PER)
-	_near_mm.instance_count = _near_cap
 	if near_fastlane:
 		_near_mutex = Mutex.new()
 		_near_sem = Semaphore.new()
@@ -1053,12 +1054,9 @@ func _reset_cache() -> void:
 	_near_task_id = -1
 	_near_cells.clear()
 	_near_slots.clear()
-	_near_free = PackedInt32Array()
 	_near_write = 0
+	_near_dirty = false
 	if _near_mm != null:
-		for i in range(_near_write):
-			_near_mm.set_instance_transform(i, Transform3D(Basis().scaled(Vector3.ZERO),
-					Vector3.ZERO))
 		_near_mm.visible_instance_count = 0
 	_near_job.clear()
 	_near_task_job.clear()
@@ -1533,6 +1531,9 @@ func _merge_begin() -> void:
 	_prune_i = 0
 	_merge_frames = 0
 	_merge_us = 0
+	_merge_one_max_us = 0
+	_merge_prune_us = 0
+	_prune_max_us = 0
 	_phase = 3
 
 
@@ -1545,8 +1546,13 @@ func _merge_step(budget_us: int) -> bool:
 	while _merge_i < _merge_queue.size():
 		if Time.get_ticks_usec() - t0 >= budget:
 			break
+		var tm: int = Time.get_ticks_usec()
 		_merge_one(_merge_queue[_merge_i])
+		var d1: int = Time.get_ticks_usec() - tm
+		if d1 > _merge_one_max_us:
+			_merge_one_max_us = d1
 		_merge_i += 1
+	var tp: int = Time.get_ticks_usec()
 	while _prune_i < _prune_keys.size():
 		if Time.get_ticks_usec() - t0 >= budget:
 			break
@@ -1559,6 +1565,10 @@ func _merge_step(budget_us: int) -> bool:
 		if _gap_to(old, _center) <= radius:
 			continue
 		_cell_pack.erase(old)
+	var dp: int = Time.get_ticks_usec() - tp
+	_merge_prune_us += dp
+	if dp > _prune_max_us:
+		_prune_max_us = dp
 	_merge_us += Time.get_ticks_usec() - t0
 	_merge_frames += 1
 	if _merge_i < _merge_queue.size() or _prune_i < _prune_keys.size():
@@ -1622,6 +1632,8 @@ func _merge_finish() -> void:
 			" grid=", _grid_ms, " worker=", _worker_ms,
 			" point=", pt_ms, " pack=", pk_ms, " merge=", _merge_ms,
 			" mergeframes=", _merge_frames,
+			" merge1max=", "%.1f" % (float(_merge_one_max_us) / 1000.0),
+			" prune=", "%.1f" % (float(_merge_prune_us) / 1000.0), "/", "%.1f" % (float(_prune_max_us) / 1000.0), " nk=", _prune_keys.size(),
 			" gridpre=", _grid_pre_ms, " presplit=[", _grid_pre_split, "]", " gridq=", _grid_queue_ms,
 			" gridcpu=", _grid_cpu_ms,
 			" hg=", _hg_cpu_ms, " dg=", _dg_cpu_ms,
@@ -1632,7 +1644,7 @@ func _merge_finish() -> void:
 			" freed_cells=", _freed_cells, " freed_slots=", _freed_slots,
 			" (tier=", _freed_tier, " out=", _freed_out, ")",
 			" near=", _near_cells.size(), " nearnew=", _near_built,
-			" nearms=", "%.1f" % _near_ms, " nrapp=", _near_applied, " nrtask=", "%.1f" % _near_task_ms, " nrwrite=", _near_write, " nrfree=", _near_free.size(), " nrpend=", _near_pending.size(), " nrflush=", "%.2f" % (float(_near_flush_us) / 1000.0),
+			" nearms=", "%.1f" % _near_ms, " nrapp=", _near_applied, " nrtask=", "%.1f" % _near_task_ms, " nrwrite=", _near_write, " nrwait=", _near_waiting.size(), " nrflush=", "%.2f" % (float(_near_flush_us) / 1000.0),
 			" cap=", str(_tier_cap), " flush=", "%.2f" % (float(_flush_us) / 1000.0))
 
 
@@ -1659,15 +1671,24 @@ func _flush_tiers() -> void:
 	_flush_us = Time.get_ticks_usec() - t0
 
 
-## 近景层整块提交：近景缓冲本身就是 MultiMesh 的 buffer 布局，
-## 一次赋值 = 一次 CPU→GPU 上传，比逐实例调 RenderingServer 快一个数量级
-## （逐实例实测 5µs/株，只够 21k/秒；这里是一帧一次 ~0.8ms 的整块 memcpy）。
+## 近景层整块提交：每格打包线程已经产出 MultiMesh 的行主序块，这里按 C 速度
+## append_array 拼成整块（主线程零逐株操作），再一次 `buffer =` 推给显卡。
 func _near_flush() -> void:
 	if not _near_dirty or _near_mm == null:
 		return
 	var t0: int = Time.get_ticks_usec()
-	_near_mm.buffer = _near_pack
-	_near_pending.clear()
+	var pack := PackedFloat32Array()
+	for cell: Vector2i in _near_slots.keys():
+		pack.append_array(_near_slots[cell] as PackedFloat32Array)
+	var n: int = pack.size() / FLOATS_PER
+	# buffer 长度必须正好等于 instance_count * 16；容量按 1.5 倍长，只增不减。
+	if n > _near_cap:
+		_near_cap = maxi(n, _near_cap + (_near_cap >> 1))
+		_near_mm.instance_count = _near_cap
+	pack.resize(_near_cap * FLOATS_PER)
+	_near_mm.buffer = pack
+	_near_mm.visible_instance_count = n
+	_near_write = n
 	_near_dirty = false
 	_near_flush_us = Time.get_ticks_usec() - t0
 
@@ -1688,10 +1709,6 @@ func _near_step(focus: Vector3) -> void:
 		return
 	var t0: int = Time.get_ticks_usec()
 	_near_ms = 0.0
-	_near_pack_us = 0
-	_near_gen_us = 0
-	_near_free_us = 0
-	_near_copy_us = 0
 	# 预取：把圈往前再铺一圈，只铺在行进方向上。高速度下（60m/s 一格只有 0.13s）
 	# 光等「进了圈再建」来不及，往前一格才有第二拍的余量。
 	if _near_center.x != 99999:
@@ -1765,13 +1782,13 @@ func _gap_to(cell: Vector2i, c: Vector2i) -> float:
 		float(maxi(absi(cell.y - c.y) - 1, 0))).length() * tile_size
 
 
-## 能立刻给结果的两条快路：近景层已经建好，或者整轮那边的打包缓存还在（纯拷贝）。
+## 能立刻给结果的两条快路：近景层已经建好，或者整轮那边的打包缓存还在（转置一次即可）。
 func _near_try_ready(cell: Vector2i) -> bool:
 	if _near_slots.has(cell):
 		return true
 	var by_tier: Dictionary = _cell_pack.get(cell, {})
 	if by_tier.has(0):
-		return _near_apply(cell, by_tier[0])
+		return _near_store(cell, _pack_to_rows(by_tier[0]))
 	return false
 
 
@@ -1792,9 +1809,14 @@ func _near_launch() -> void:
 		return
 	if _hg_data.is_empty():
 		return
+	# 网格线程正在原地改写 _hg_data/_rg_data（resize + 填充）：这时 duplicate 快照会
+	# 读到半截数组（实测 Out of bounds，甚至段错误）。等它写完再开急件批。
+	if _phase == 1 and _grid_id >= 0 and not WorkerThreadPool.is_task_completed(_grid_id):
+		return
 	# 网格快照：整轮重建会改 _hg_data/_rg_data/terrain_rect，急件在 worker 里
 	# 必须看一份不动的副本，否则会读越界（实测报过 Out of bounds）。
-	_near_ctx = {
+	# 快照跟批任务一起在锁内交接：线程只从 _near_t_ctx 取，主线程不并发改它。
+	var ctx: Dictionary = {
 		"hg": _hg_data.duplicate(),
 		"hn": _hg_cur_n,
 		"rg": _rg_data.duplicate(),
@@ -1806,12 +1828,14 @@ func _near_launch() -> void:
 	_near_task_us = Time.get_ticks_usec()
 	_near_mutex.lock()
 	_near_t_in = _near_task_job
+	_near_t_ctx = ctx
 	_near_mutex.unlock()
 	_near_task_id = 1        # 有批在飞
 	_near_sem.post()
 
 
-## 专用线程主循环：拿一批格 -> 生成点集 + 打包 -> 交给主线程。
+## 专用线程主循环：拿一批格 -> 生成点集 + 打包 + 转成 MultiMesh 行主序块 -> 交给主线程。
+## 转置也放在这里：主线程只收成品引用，不再逐株搬 16 个 float。
 func _near_thread_loop() -> void:
 	while true:
 		_near_sem.wait()
@@ -1821,7 +1845,8 @@ func _near_thread_loop() -> void:
 			return
 		var batch: Array = _near_t_in
 		_near_t_in = []
-		var ctx: Dictionary = _near_ctx
+		var ctx: Dictionary = _near_t_ctx
+		_near_t_ctx = {}
 		_near_mutex.unlock()
 		# 逐格回传：不攒成一批，脚下那一格算完就能被主线程取走（高速度下差好几帧）
 		for cell: Vector2i in batch:
@@ -1829,13 +1854,16 @@ func _near_thread_loop() -> void:
 			var pts: PackedFloat32Array = _runtime_chunk_points(cell, 0, {})
 			if pts.is_empty():
 				continue
-			var made: Array = [cell, _pack_points(cell, 0, pts, ctx)]
+			var pcol: PackedFloat32Array = _pack_points(cell, 0, pts, ctx)
+			if pcol.is_empty():
+				continue
+			var made: Array = [cell, _pack_to_rows(pcol)]
 			_near_mutex.lock()
 			_near_t_out.append(made)
 			_near_mutex.unlock()
 
 
-## 主线程收货：分配槽位 + 搬 16 floats + 排到上传队首，只有 memcpy 与字典操作。
+## 主线程收货：只存成品引用 + 标脏，零逐株拷贝。
 func _near_collect() -> void:
 	if _near_task_id < 0:
 		return
@@ -1846,102 +1874,74 @@ func _near_collect() -> void:
 	_near_mutex.unlock()
 	if done.is_empty() and busy:
 		return
-	if done.is_empty():
-		_near_task_id = -1        # 这一批跑完了（可能全是空点集）
-	else:
-		_near_task_id = -1
-	_near_task_ms = float(Time.get_ticks_usec() - _near_task_us) / 1000.0
+	_near_task_id = -1
+	if not done.is_empty():
+		_near_task_ms = float(Time.get_ticks_usec() - _near_task_us) / 1000.0
 	var applied: int = 0
 	for rec: Array in done:
 		var cell: Vector2i = rec[0]
 		_near_waiting.erase(cell)
 		if not _near_cells.has(cell):
 			continue                    # 已经跑出近景圈，结果作废
-		if _near_apply(cell, rec[1]):
+		if _near_store(cell, rec[1]):
 			applied += 1
 	_near_task_job = []
-	_near_ctx = {}
 	if applied > 0:
 		_near_built += applied
-	_near_launch()
+		_near_launch()
 
 
-## 把打包结果落到近景层缓冲并排进上传队首。返回是否真的建了这一格。
-func _near_apply(cell: Vector2i, pack: PackedFloat32Array) -> bool:
-	var n: int = pack.size() / FLOATS_PER
-	if n <= 0:
+## 收下一格的行主序实例块（打包线程已排好 MultiMesh 布局）。返回是否真的建了这一格。
+func _near_store(cell: Vector2i, rows: PackedFloat32Array) -> bool:
+	if rows.is_empty():
 		_near_fail += 1
 		return false
 	if _near_slots.has(cell):
 		return true                     # 已经有了
-	var slots: PackedInt32Array = _alloc_near(n)
-	if slots.size() < n:
-		for s: int in slots:
-			_near_free.append(s)
-		_near_fail += 1
-		return false
-	_near_slots[cell] = slots
-	var c0: int = Time.get_ticks_usec()
-	# 直接写成 MultiMesh buffer 的行主序布局：3 行 (x,y,z) + 平移 + 自定义数据。
-	# pack 里存的是列（right / up*s / forward），这里转置一次，之后整块提交即可。
-	for k in range(n):
-		var s: int = slots[k]
-		var src: int = k * FLOATS_PER
-		var dst: int = s * FLOATS_PER
-		_near_pack[dst] = pack[src]
-		_near_pack[dst + 1] = pack[src + 3]
-		_near_pack[dst + 2] = pack[src + 6]
-		_near_pack[dst + 3] = pack[src + 9]
-		_near_pack[dst + 4] = pack[src + 1]
-		_near_pack[dst + 5] = pack[src + 4]
-		_near_pack[dst + 6] = pack[src + 7]
-		_near_pack[dst + 7] = pack[src + 10]
-		_near_pack[dst + 8] = pack[src + 2]
-		_near_pack[dst + 9] = pack[src + 5]
-		_near_pack[dst + 10] = pack[src + 8]
-		_near_pack[dst + 11] = pack[src + 11]
-		_near_pack[dst + 12] = pack[src + 12]
-		_near_pack[dst + 13] = pack[src + 13]
-		_near_pack[dst + 14] = pack[src + 14]
-		_near_pack[dst + 15] = pack[src + 15]
-		_near_pending[s] = true
-	_near_copy_us += Time.get_ticks_usec() - c0
+	_near_slots[cell] = rows
 	_near_dirty = true
 	_near_applied += 1
 	return true
 
 
-## 近景层槽位池：先复用空闲槽，再往后长。
-func _alloc_near(n: int) -> PackedInt32Array:
-	var out := PackedInt32Array()
-	while out.size() < n and not _near_free.is_empty():
-		out.append(_near_free[_near_free.size() - 1])
-		_near_free.remove_at(_near_free.size() - 1)
-	while out.size() < n and _near_write < _near_cap:
-		out.append(_near_write)
-		_near_write += 1
-		_near_mm.visible_instance_count = _near_write
-	return out
+## 列主序 pack（right / up*s / forward + 平移 + 自定义）→ MultiMesh buffer 的行主序布局：
+## 3 行基向量 (x,y,z) + 平移 + 自定义数据，每株 16 个 float。
+## 长循环，只在线程里（或极少数走 _cell_pack 快路的场合）调用。
+func _pack_to_rows(pack: PackedFloat32Array) -> PackedFloat32Array:
+	var n: int = pack.size() / FLOATS_PER
+	var rows := PackedFloat32Array()
+	rows.resize(n * FLOATS_PER)
+	for k in range(n):
+		var s: int = k * FLOATS_PER
+		rows[s] = pack[s]
+		rows[s + 1] = pack[s + 3]
+		rows[s + 2] = pack[s + 6]
+		rows[s + 3] = pack[s + 9]
+		rows[s + 4] = pack[s + 1]
+		rows[s + 5] = pack[s + 4]
+		rows[s + 6] = pack[s + 7]
+		rows[s + 7] = pack[s + 10]
+		rows[s + 8] = pack[s + 2]
+		rows[s + 9] = pack[s + 5]
+		rows[s + 10] = pack[s + 8]
+		rows[s + 11] = pack[s + 11]
+		rows[s + 12] = pack[s + 12]
+		rows[s + 13] = pack[s + 13]
+		rows[s + 14] = pack[s + 14]
+		rows[s + 15] = pack[s + 15]
+	return rows
 
 
-## 某一格离开近景圈：把它的实例清零（退化三角形）再把槽位放回池子。
-## 不还槽位会让近景缓冲无限涨，还了才能一直贴着 25 格用。
+## 某一格离开近景圈：只需撤掉引用；下次提交按剩余格重新拼块（C 速度），
+## 主线程不再逐株清零。
 func _near_release(cell: Vector2i) -> void:
-	var got: Variant = _near_slots.get(cell)
-	if got == null:
-		return
-	var slots: PackedInt32Array = got
-	_near_slots.erase(cell)
-	for s: int in slots:
-		var o: int = s * FLOATS_PER
-		for f in range(12):
-			_near_pack[o + f] = 0.0     # 零缩放 = 退化三角形，不参与渲染
-		_near_free.append(s)
-		_near_pending[s] = true
-	_near_dirty = true
+	if _near_slots.erase(cell):
+		_near_dirty = true
 
 
 func _process(_delta: float) -> void:
+	var pf: bool = profile_sections
+	var p0: int = Time.get_ticks_usec() if pf else 0
 	var focus: Vector3 = _camera_pos()
 	var c: Vector2i = Vector2i(floori(focus.x / tile_size), floori(focus.z / tile_size))
 	var cam: Camera3D = get_viewport().get_camera_3d()
@@ -1951,33 +1951,67 @@ func _process(_delta: float) -> void:
 		turned = rad_to_deg(fwd.angle_to(_last_cull_fwd)) > cull_rotation_deg
 	# 急件通道先跑：脚下一圈永远按相机实时位置补齐，不等整轮重建。
 	_near_step(focus)
+	var p1: int = Time.get_ticks_usec() if pf else 0
 	if (c != _center or turned) and not _busy:
 		_start_rebuild(c, focus)
+	var p2: int = Time.get_ticks_usec() if pf else 0
 	for mat: ShaderMaterial in _mats:
 		mat.set_shader_parameter("cam_pos", focus)
 	if _busy:
+		var tb0: int = Time.get_ticks_usec() if pf else 0
+		var tb_info: String = ""
 		if _phase == 1:
 			# 等网格线程的同时分帧归还槽位，两件都完了才派 worker。
 			var grid_done: bool = _grid_id < 0 or WorkerThreadPool.is_task_completed(_grid_id)
 			var rel_done: bool = _release_step(release_budget_us)
 			if grid_done and rel_done:
+				var ta0: int = Time.get_ticks_usec() if pf else 0
 				if _grid_id >= 0:
 					WorkerThreadPool.wait_for_task_completion(_grid_id)
 					_grid_ms = Time.get_ticks_msec() - _build_start_ms
 					_grid_id = -1
+				var ta1: int = Time.get_ticks_usec() if pf else 0
 				_after_release()
+				if pf:
+					var ta2: int = Time.get_ticks_usec()
+					tb_info = "p1 gwait=%.1f after=%.1f" % [
+						float(ta1 - ta0) / 1000.0, float(ta2 - ta1) / 1000.0]
 		elif _phase == 2 and WorkerThreadPool.is_group_task_completed(_group_id):
+			var tb_0: int = Time.get_ticks_usec() if pf else 0
 			WorkerThreadPool.wait_for_group_task_completion(_group_id)
+			var tb_1: int = Time.get_ticks_usec() if pf else 0
 			_worker_ms = Time.get_ticks_msec() - _build_start_ms - _grid_ms
 			# 收产物 + 起合并队列，然后当帧就先合一步，别白等一帧
 			_merge_begin()
+			var tb_2: int = Time.get_ticks_usec() if pf else 0
 			_merge_step(merge_budget_us)
+			if pf:
+				var tb_3: int = Time.get_ticks_usec()
+				tb_info = "p2 gwait=%.1f begin=%.1f step=%.1f" % [
+					float(tb_1 - tb_0) / 1000.0, float(tb_2 - tb_1) / 1000.0,
+					float(tb_3 - tb_2) / 1000.0]
 		elif _phase == 3:
+			var tc0: int = Time.get_ticks_usec() if pf else 0
 			_merge_step(merge_budget_us)
+			if pf:
+				tb_info = "p3 step=%.1f" % (float(Time.get_ticks_usec() - tc0) / 1000.0)
+		if pf and Time.get_ticks_usec() - tb0 > 15000:
+			print("BUSY_SLOW total=%.1f %s" % [float(Time.get_ticks_usec() - tb0) / 1000.0, tb_info])
+	var p3: int = Time.get_ticks_usec() if pf else 0
 	_near_collect()
+	var p4: int = Time.get_ticks_usec() if pf else 0
 	_near_verify()
+	var p5: int = Time.get_ticks_usec() if pf else 0
 	_near_flush()
+	var p6: int = Time.get_ticks_usec() if pf else 0
 	_flush_tiers()
+	var p7: int = Time.get_ticks_usec() if pf else 0
+	# 分段耗时（µs）：near_step / rebuild_start / busy(网格等+归还+合并) /
+	# near_collect / near_verify / near_flush / flush_tiers / total / phase
+	if pf:
+		_prof_sections = PackedInt32Array([
+			p1 - p0, p2 - p1, p3 - p2, p4 - p3, p5 - p4, p6 - p5, p7 - p6,
+			p7 - p0, _phase, 1 if _busy else 0])
 
 
 func _exit_tree() -> void:
@@ -2037,25 +2071,19 @@ func set_active(active: bool) -> void:
 ## 供诊断工具用，别让「脚下就绪率」的口径只盯着整轮那一套。
 func ready_ratio(cell: Vector2i) -> float:
 	if _near_slots.has(cell):
-		var arr: PackedInt32Array = _near_slots[cell]
-		if arr.is_empty():
-			return 0.0
-		var up: int = 0
-		for s: int in arr:
-			if not _near_pending.has(s):
-				up += 1
-		return float(up) / float(arr.size())
+		# 整块提交：打包线程产出后主线程同一帧 _near_flush 就推上去；
+		# 没有「入队没搬」的逐株中间态。
+		return 1.0
 	if _cell_slots.has(cell):
-		# 整块提交的模型下没有「入队没搬」这个中间态：写进缓冲 = 本帧提交。
 		return 1.0
 	return -1.0
 
 
-## 近景层当前的实例数（不含已释放的空槽位）。
+## 近景层当前的实例数。
 func near_instance_count() -> int:
 	var n: int = 0
 	for v: Variant in _near_slots.values():
-		n += (v as PackedInt32Array).size()
+		n += (v as PackedFloat32Array).size() / FLOATS_PER
 	return n
 
 
@@ -2108,11 +2136,11 @@ func stats() -> Dictionary:
 	"near_cells": _near_cells.size(),
 	"near_slots_cells": _near_slots.size(),
 	"near_write": _near_write,
-	"near_free": _near_free.size(),
+	"near_cap": _near_cap,
 	"near_visible": _near_mm.visible_instance_count if _near_mm != null else 0,
 	"near_built": _near_built,
 	"near_ms": _near_ms,
-	"near_urgent": _near_pending.size(),
+	"near_urgent": _near_waiting.size(),
 	"near_fail": _near_fail,
 	"near_center": _near_center,
 }

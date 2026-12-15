@@ -44,6 +44,8 @@ var ring_defs_high: Array = []
 ## 单侧露出"加载空带"（此前每环用各自 shift*0.5 阈值触发，正是空带根因）。
 ## 中心吸附格随挡位 P0 步长变化。后台任务通过 payload 携带自己的快照。
 var center_snap: float = 22.5
+## 诊断用：true 时每次整批切环打印各段耗时（默认关）。
+var profile_apply: bool = false
 
 static func snapped_center(c: Vector2, snap: float) -> Vector2:
 	return Vector2(roundf(c.x / snap) * snap,
@@ -344,16 +346,159 @@ func _apply_water_theme(mat: ShaderMaterial) -> void:
 func _rebuild_depth_texture() -> void:
 	if is_nan(_center_committed.x) or _depth_rings.is_empty():
 		return
-	var img: Image = Image.create(DEPTH_TEX_SIZE, DEPTH_TEX_SIZE, false, Image.FORMAT_RGBAF)
-	for j in range(DEPTH_TEX_SIZE):
-		var wz: float = _center_committed.y + (float(j) / float(DEPTH_TEX_SIZE - 1) * 2.0 - 1.0) * float(ToonStyle.SHADER_PARAMS["depth_half"])
-		for i in range(DEPTH_TEX_SIZE):
-			var wx: float = _center_committed.x + (float(i) / float(DEPTH_TEX_SIZE - 1) * 2.0 - 1.0) * float(ToonStyle.SHADER_PARAMS["depth_half"])
-			var h: float = _sample_ring_height(wx, wz)
-			if is_nan(h):
-				img.set_pixel(i, j, Color(0.5, 0.0, 0.0, 1.0))
+	# 96×96=9216 个采样点，原来逐点调 _sample_ring_height（每次 for in [0,1]
+	# 分配数组 + 字典 get 带默认值），主线程要 55ms。这里把两环的网格描述、
+	# 列/行映射表全部预计算成 packed 数组，内层只剩数组下标与 lerp，
+	# 且直接拼浮点数组交给 Image 一次性创建，省去 9216 次 set_pixel。
+	var n_px: int = DEPTH_TEX_SIZE
+	var half: float = float(ToonStyle.SHADER_PARAMS["depth_half"])
+	var cx: float = _center_committed.x
+	var cz: float = _center_committed.y
+	var inv_span: float = 2.0 * half / float(n_px - 1)
+	var wx_arr := PackedFloat32Array()
+	wx_arr.resize(n_px)
+	var wz_arr := PackedFloat32Array()
+	wz_arr.resize(n_px)
+	var coord := PackedFloat32Array()
+	coord.resize(n_px)
+	coord[0] = -half
+	for i in range(1, n_px):
+		var t: float = float(i) * inv_span - half
+		coord[i] = t
+		wx_arr[i] = cx + t
+		wz_arr[i] = cz + t
+	# 两环各自的采样表：列/行索引 + 权重 + 是否落在该环矩形内。
+	var descs: Array = []
+	for idx: int in [0, 1]:
+		var src: Dictionary = _depth_rings.get(idx, {})
+		if src.is_empty():
+			descs.append(null)
+			continue
+		var rcx: float = float(src["cx"])
+		var rcz: float = float(src["cz"])
+		var rhalf: float = float(src["half"])
+		var n: int = int(src["n"])
+		var step_m: float = 2.0 * rhalf / float(n - 1)
+		var inv_step: float = 1.0 / step_m
+		var x0: float = rcx - rhalf
+		var z0: float = rcz - rhalf
+		var hx_i0 := PackedInt32Array()
+		hx_i0.resize(n_px)
+		var hx_tx := PackedFloat32Array()
+		hx_tx.resize(n_px)
+		var hx_ok := PackedByteArray()
+		hx_ok.resize(n_px)
+		var hz_j0 := PackedInt32Array()
+		hz_j0.resize(n_px)
+		var hz_tz := PackedFloat32Array()
+		hz_tz.resize(n_px)
+		var hz_ok := PackedByteArray()
+		hz_ok.resize(n_px)
+		for k in range(n_px):
+			var cw: float = coord[k]
+			if absf(cw - rcx) <= rhalf:
+				var fx: float = (wx_arr[k] - x0) * inv_step
+				var i0: int = clampi(int(floorf(fx)), 0, n - 2)
+				hx_i0[k] = i0
+				hx_tx[k] = clampf(fx - float(i0), 0.0, 1.0)
+				hx_ok[k] = 1
 			else:
-				img.set_pixel(i, j, Color(clampf((h + 4096.0) / 8192.0, 0.0, 1.0), 1.0, 0.0, 1.0))
+				hx_ok[k] = 0
+			if absf(cw - rcz) <= rhalf:
+				var fz: float = (wz_arr[k] - z0) * inv_step
+				var j0: int = clampi(int(floorf(fz)), 0, n - 2)
+				hz_j0[k] = j0
+				hz_tz[k] = clampf(fz - float(j0), 0.0, 1.0)
+				hz_ok[k] = 1
+			else:
+				hz_ok[k] = 0
+		descs.append({
+			"n": n, "h": src["h"],
+			"xi0": hx_i0, "xtx": hx_tx, "xok": hx_ok,
+			"zj0": hz_j0, "ztz": hz_tz, "zok": hz_ok,
+		})
+	var d0: Variant = descs[0]
+	var d1: Variant = descs[1]
+	# 展开到局部变量：像素循环里只碰 packed 数组下标和标量，不再查字典。
+	var has0: bool = d0 != null
+	var has1: bool = d1 != null
+	var n0: int = 0
+	var hs0 := PackedFloat32Array()
+	var xi0_0 := PackedInt32Array()
+	var xtx0 := PackedFloat32Array()
+	var xok0 := PackedByteArray()
+	var zj0_0 := PackedInt32Array()
+	var ztz0 := PackedFloat32Array()
+	var zok0 := PackedByteArray()
+	if has0:
+		var a0: Dictionary = d0
+		n0 = int(a0["n"])
+		hs0 = a0["h"]
+		xi0_0 = a0["xi0"]
+		xtx0 = a0["xtx"]
+		xok0 = a0["xok"]
+		zj0_0 = a0["zj0"]
+		ztz0 = a0["ztz"]
+		zok0 = a0["zok"]
+	var n1: int = 0
+	var hs1 := PackedFloat32Array()
+	var xi0_1 := PackedInt32Array()
+	var xtx1 := PackedFloat32Array()
+	var xok1 := PackedByteArray()
+	var zj0_1 := PackedInt32Array()
+	var ztz1 := PackedFloat32Array()
+	var zok1 := PackedByteArray()
+	if has1:
+		var a1: Dictionary = d1
+		n1 = int(a1["n"])
+		hs1 = a1["h"]
+		xi0_1 = a1["xi0"]
+		xtx1 = a1["xtx"]
+		xok1 = a1["xok"]
+		zj0_1 = a1["zj0"]
+		ztz1 = a1["ztz"]
+		zok1 = a1["zok"]
+	var out := PackedFloat32Array()
+	out.resize(n_px * n_px * 4)
+	var o: int = 0
+	const INV_RANGE: float = 1.0 / 8192.0
+	for j in range(n_px):
+		var row_ok0: bool = has0 and zok0[j] != 0
+		var row_ok1: bool = has1 and zok1[j] != 0
+		var row0: int = 0
+		var tz0: float = 0.0
+		if row_ok0:
+			row0 = zj0_0[j] * n0
+			tz0 = ztz0[j]
+		var row1: int = 0
+		var tz1: float = 0.0
+		if row_ok1:
+			row1 = zj0_1[j] * n1
+			tz1 = ztz1[j]
+		for i in range(n_px):
+			var h: float = NAN
+			if row_ok0 and xok0[i] != 0:
+				var i0: int = xi0_0[i]
+				var tx: float = xtx0[i]
+				var b0: int = row0 + i0
+				var b1: int = b0 + n0
+				h = lerpf(lerpf(hs0[b0], hs0[b0 + 1], tx), lerpf(hs0[b1], hs0[b1 + 1], tx), tz0)
+			if is_nan(h) and row_ok1 and xok1[i] != 0:
+				var i1: int = xi0_1[i]
+				var tx_1: float = xtx1[i]
+				var c0: int = row1 + i1
+				var c1: int = c0 + n1
+				h = lerpf(lerpf(hs1[c0], hs1[c0 + 1], tx_1), lerpf(hs1[c1], hs1[c1 + 1], tx_1), tz1)
+			if is_nan(h):
+				out[o] = 0.5
+				out[o + 1] = 0.0
+			else:
+				out[o] = clampf((h + 4096.0) * INV_RANGE, 0.0, 1.0)
+				out[o + 1] = 1.0
+			out[o + 2] = 0.0
+			out[o + 3] = 1.0
+			o += 4
+	var img: Image = Image.create_from_data(n_px, n_px, false, Image.FORMAT_RGBAF, out.to_byte_array())
 	# P1-3：原地更新同一张纹理。recentre 每次 create_from_image 都会新建 GPU
 	# 纹理对象并重绑 shader，96×96 虽小却是每次跨格必付的固定开销。
 	if _depth_tex != null \
@@ -1723,15 +1868,25 @@ func _process(delta: float) -> void:
 				batch_ok = false
 				break
 		if batch_ok:
+			var ta: int = Time.get_ticks_usec()
 			for i in range(_rings.size()):
 				_apply_ring(i, _pending_data[i] as Dictionary)
+			var tb: int = Time.get_ticks_usec()
 			_pending_data.clear()
 			changed = true
 			_rebuild_depth_texture()
+			var tc: int = Time.get_ticks_usec()
 			_rebuild_decor(_center_committed.x, _center_committed.y)
 			_rebuild_grass_field(_center_committed.x, _center_committed.y)
+			var td: int = Time.get_ticks_usec()
 			_retire_old_rings()
 			_flush_pending_mode()
+			var te: int = Time.get_ticks_usec()
+			if profile_apply:
+				print("WORLD_APPLY rings=%.1f depth=%.1f decorfield=%.1f retire=%.1f total=%.1f" % [
+					float(tb - ta) / 1000.0, float(tc - tb) / 1000.0,
+					float(td - tc) / 1000.0, float(te - td) / 1000.0,
+					float(te - ta) / 1000.0])
 	recentre()
 	if changed:
 		rings_updated.emit()

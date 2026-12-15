@@ -7,6 +7,8 @@ extends SceneTree
 ##   --grass=0   把 GrassScatter 的 _process 整个关掉（只剩渲染）
 ##   --vsync=0   关垂直同步（默认关，避免 60 帧天花板遮住问题）
 ##   --merge=0   重建收尾的合并不分帧（一次合完，对照用）
+##   --prof=0    关掉分段计时（默认开：GrassScatter 里 profile_sections）
+##   --nearvis=0 只隐藏近景层的 MultiMesh 节点（逻辑照跑，区分「画」还是「算」的代价）
 ##
 ## 用法：
 ##   Godot --path . --resolution 1280x720 --script res://tools/diag_fps_move.gd -- --speed=42 --run=10
@@ -42,6 +44,12 @@ var _upload_us: int = -1
 var _merge_us: int = -1
 var _switches_applied: bool = false
 var _warm_us: int = -1
+var _prof_on: bool = true
+var _nearvis_on: bool = true
+var _workers: int = -1
+var _pf_all: Array = []
+var _pf_slow: Array = []
+const PF_NAMES := ["near_step", "rebuild_start", "busy", "near_collect", "near_verify", "near_flush", "flush_tiers", "total"]
 
 var _run_start_us: int = 0
 var _last_us: int = 0
@@ -80,6 +88,12 @@ func _initialize() -> void:
 			_upload_us = int(a.trim_prefix("--upload="))
 		elif a.begins_with("--merge="):
 			_merge_us = int(a.trim_prefix("--merge="))
+		elif a.begins_with("--prof="):
+			_prof_on = float(a.trim_prefix("--prof=")) > 0.5
+		elif a.begins_with("--nearvis="):
+			_nearvis_on = float(a.trim_prefix("--nearvis=")) > 0.5
+		elif a.begins_with("--workers="):
+			_workers = int(a.trim_prefix("--workers="))
 		elif a.begins_with("--tag="):
 			_tag = a.trim_prefix("--tag=")
 	_dir = Vector3(sin(HEADING), 0.0, cos(HEADING))
@@ -107,6 +121,16 @@ func _apply_switches() -> void:
 		_scatter.set("flush_budget_us", _upload_us)
 	if _merge_us >= 0:
 		_scatter.set("merge_budget_us", _merge_us)
+	if _prof_on:
+		_scatter.set("profile_sections", true)
+		if _world != null:
+			_world.set("profile_apply", true)
+	if _workers >= 1:
+		_scatter.set("worker_count", _workers)
+	if not _nearvis_on:
+		var nn: Node = _scatter.get_node_or_null("Near_Feet")
+		if nn != null:
+			(nn as Node3D).visible = false
 	_switches_applied = true
 
 
@@ -201,6 +225,9 @@ func _process(_delta: float) -> bool:
 		_last_us = _run_start_us
 		_sec_start_us = _run_start_us
 		_gen_seen = int(_scatter.stats().get("generation", -1))
+		for i in range(PF_NAMES.size()):
+			_pf_all.append([])
+			_pf_slow.append([])
 		print("FPS_START nearflag=%s near_write=%d" % [
 			str(_scatter.get("near_fastlane")), _near_write_now()])
 		if not _grass_on:
@@ -211,6 +238,13 @@ func _process(_delta: float) -> bool:
 	var dt_ms: float = float(now_us - _last_us) / 1000.0
 	_last_us = now_us
 	_dt.append(dt_ms)
+	if dt_ms > 45.0:
+		var pa2: PackedInt32Array = _scatter.get("_prof_sections") if _prof_on else PackedInt32Array()
+		var ps: String = ""
+		if pa2.size() >= 8:
+			for i in range(8):
+				ps += "%s=%.1f " % [PF_NAMES[i], float(pa2[i]) / 1000.0]
+		print("FPS_SPIKE t=%.2f dt=%.1f %s" % [float(now_us - _run_start_us) / 1000000.0, dt_ms, ps])
 	if dt_ms < 20.0:
 		_bucket[0] += 1
 	elif dt_ms < 33.0:
@@ -222,6 +256,14 @@ func _process(_delta: float) -> bool:
 	else:
 		_bucket[4] += 1
 	_proc.append(Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0)
+	if _prof_on and not _pf_all.is_empty():
+		var pf: Variant = _scatter.get("_prof_sections")
+		if pf != null and (pf as PackedInt32Array).size() >= 8:
+			var pa: PackedInt32Array = pf
+			for i in range(8):
+				(_pf_all[i] as Array).append(float(pa[i]) / 1000.0)
+				if dt_ms > 33.0:
+					(_pf_slow[i] as Array).append(float(pa[i]) / 1000.0)
 
 	# 推进（按真实帧时间，速度才是真的）
 	var step_s: float = clampf(dt_ms / 1000.0, 0.0, 0.5)
@@ -288,6 +330,16 @@ func _finish() -> void:
 	print("FPS_PROC mainproc p50=%.2f p90=%.2f p99=%.2f max=%.2f mean=%.2f ms (占帧时间 %.0f%%)" % [
 		_pct(_proc, 0.5), _pct(_proc, 0.9), _pct(_proc, 0.99), _pct(_proc, 1.0),
 		_sum(_proc) / float(n), 100.0 * _sum(_proc) / maxf(total_ms, 1.0)])
+	if _prof_on and not _pf_all.is_empty() and (_pf_all[0] as Array).size() > 0:
+		var parts: Array = []
+		for i in range(PF_NAMES.size()):
+			var a: Array = _pf_all[i]
+			var sl: Array = _pf_slow[i]
+			parts.append("%s max=%.1f p90=%.1f mean=%.1f | slow sum=%.0f n=%d max=%.1f" % [
+				PF_NAMES[i], _pct(a, 1.0), _pct(a, 0.9), _sum(a) / float(a.size()),
+				_sum(sl), sl.size(), _pct(sl, 1.0)])
+		for line: String in parts:
+			print("FPS_PROF ", line)
 	print("FPS_DONE tag=%s speed=%.0f rebuilds=%d rebuild_every=%.2fs last_ms=%d near_cells=%d near_write=%d" % [
 		tag, _speed, _rebuilds, elapsed_s / maxf(float(_rebuilds), 1.0), _last_gen_ms,
 		_near_cells_now(), _near_write_now()])
