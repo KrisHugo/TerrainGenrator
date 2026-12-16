@@ -564,6 +564,15 @@ func ring_height_at(wx: float, wz: float) -> float:
 	return _sample_height_from(_depth_rings, wx, wz) * vertical_exaggeration
 
 
+## P10 P2：草海高度网格的首建前置条件——两环高度快照已应用。
+## 环未就绪时 ring_height_at 全返回 NAN，草海会退回昂贵的解析高度，
+## 所以 GrassScatter 把首轮网格排到本函数为 true 之后再启动（首建 ~0.2s）。
+func grass_heights_ready() -> bool:
+	var a: Dictionary = _depth_rings.get(0, {})
+	var b: Dictionary = _depth_rings.get(1, {})
+	return not a.is_empty() and not b.is_empty()
+
+
 func _sample_ring_height(wx: float, wz: float) -> float:
 	return _sample_height_from(_depth_rings, wx, wz)
 

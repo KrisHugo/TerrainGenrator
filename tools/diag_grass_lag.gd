@@ -1,8 +1,8 @@
 extends SceneTree
-## P10（P1）GPU 常驻环带移动诊断（只读）：
+## P10（P2）GPU 常驻环带移动诊断（只读）：
 ## 以 42m/s 沿固定航向移动若干秒，逐帧检查：
 ##   - 脚下格 ready_ratio 是否 1.0、进入新格有没有未就绪；
-##   - 四档环带 609 格是否始终全就绪（抽查）；
+##   - 五条环带（近景 609 格 + 300m 远带 528 粗格）是否始终全就绪（抽查）；
 ##   - 密度预取待算峰值、跨 64m 量化块网格重建次数与耗时、帧时间分布。
 ## 用法：
 ##   Godot --path . --resolution 1280x720 --script res://tools/diag_grass_lag.gd -- --run=6 --speed=42
@@ -79,9 +79,18 @@ func _foot_cell() -> Vector2i:
 
 func _all_ring_bad(cam: Vector2i) -> int:
 	var bad: int = 0
-	for ring: Dictionary in (_scatter.get("_gpu_rings") as Array):
+	var rings: Array = _scatter.get("_gpu_rings")
+	for t in range(mini(4, rings.size())):
+		var ring: Dictionary = rings[t]
 		for o: Vector2i in (ring["cells"] as Array):
 			if float(_scatter.call("ready_ratio", cam + o)) < 0.999:
+				bad += 1
+	if rings.size() > 4:
+		var far_ring: Dictionary = rings[4]
+		var fc: Vector2i = _scatter.call("_far_cell_of_cam", cam)
+		for o: Vector2i in (far_ring["cells"] as Array):
+			var center: Vector2i = _scatter.call("_far_density_key", fc + o)
+			if float(_scatter.call("ready_ratio", center)) < 0.999:
 				bad += 1
 	return bad
 
@@ -110,6 +119,7 @@ func _process(_delta: float) -> bool:
 		if not _rings_ready() or bool(st0.get("busy", true)) or int(st0.get("total", 0)) <= 0 \
 				or not bool(st0.get("gpu_ready", false)) \
 				or int(st0.get("gpu_ring_missing", 99)) > 0 \
+				or int(st0.get("far_missing", 99)) > 0 \
 				or int(st0.get("gpu_dense_pending", 99)) > 0:
 			return false
 		_started = true
@@ -160,7 +170,7 @@ func _process(_delta: float) -> bool:
 		print("GRASS_LAG speed=%.0f frames=%d fps=%.1f travelled=%.0fm foot_ready=%.1f%% enter=%d enter_miss=%d ring_bad=%d/%d pending_max=%d rebuilds=%d grid_ms_max=%d dt_p50=%.1f dt_p95=%.1f dt_max=%.1f" % [
 			_speed, _foot_frames, fps, _travelled,
 			100.0 * float(_foot_ready) / maxf(float(_foot_frames), 1.0),
-			_enter, _enter_miss, _ring_bad, _ring_samples * 609, _pending_max,
+			_enter, _enter_miss, _ring_bad, _ring_samples * 1137, _pending_max,
 			_rebuilds, _grid_ms_max, _pct(_dt, 0.5), _pct(_dt, 0.95), _pct(_dt, 1.0)])
 		quit(0)
 		return true

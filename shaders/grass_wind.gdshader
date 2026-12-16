@@ -55,6 +55,11 @@ uniform float fog_near = 120.0;
 uniform float fog_far = 880.0;
 uniform float far_dist = 78.0;      // P0-2：tier3 渐隐起点（GrassScatter.lod_far）
 uniform float field_radius = 104.0; // P0-2：草海外缘（GrassScatter.radius）
+// P2：300m 远景大贴片带 —— 在 78~104m 段与 tier3 交叉淡入，260~300m 淡出到草皮色带。
+uniform float far_band_in = 78.0;
+uniform float far_band_in_full = 104.0;
+uniform float far_band_out_start = 252.0;
+uniform float far_band_out = 300.0;
 // P9：tier3 远景贴片的切线空间法线贴图（由 GrassScatter 程序生成，无外部资源）
 uniform sampler2D patch_normal_tex : hint_default_white, repeat_enable;
 uniform float patch_normal_strength = 0.55;
@@ -150,11 +155,12 @@ float gpu_round(float x) {
 }
 
 // CPU 的 round(世界坐标×10)：世界坐标为负时 .5 必须向负方向取整（远离零）。
-// 世界坐标 = 格号×8 + 格内偏移；格号×80 是精确整数，只对格内偏移取整。
-int gpu_world_key(int cell_i, float inner01) {
-	int base = cell_i * 80;
-	return cell_i >= 0 ? base + int(floor(inner01 * 10.0 + 0.5))
-			: base - int(floor(0.5 - inner01 * 10.0));
+// 世界坐标 = 格号×格宽 + 格内偏移（米）；格号×(格宽×10) 是精确整数，只对格内偏移取整。
+// P2：格宽按档给（近景 8m / 远带 24m），所以 tile10 由 gpu_tile 传入。
+int gpu_world_key(int cell_i, float inner_m, int tile10) {
+	int base = cell_i * tile10;
+	return cell_i >= 0 ? base + int(floor(inner_m * 10.0 + 0.5))
+			: base - int(floor(0.5 - inner_m * 10.0));
 }
 
 void vertex() {
@@ -204,8 +210,9 @@ void vertex() {
 			// 姿态 hash 用 round(世界坐标×10)：CPU 点集先把位置存成 float32 世界坐标再 ×10 取整
 			// （94000 量级下 ulp≈0.0078，×10 后 0.078，必须先在 float32 世界坐标上落地再减掉
 			// 格原点，才能和 CPU 落在同一边）；负格 .5 方向由 gpu_world_key 处理。
-			int kx = gpu_world_key(wc.x, wx - float(wc.x) * gpu_tile);
-			int kz = gpu_world_key(wc.y, wz - float(wc.y) * gpu_tile);
+			int tile10 = int(floor(gpu_tile * 10.0 + 0.5));
+			int kx = gpu_world_key(wc.x, wx - float(wc.x) * gpu_tile, tile10);
+			int kz = gpu_world_key(wc.y, wz - float(wc.y) * gpu_tile, tile10);
 
 			// 高度(y) / 坡面法线(nx,nz) / 生长因子：65×65 网格纹理手动双线性，同 _grid_query_hg。
 			vec2 g = (vec2(wx, wz) - gpu_grid_origin) * gpu_grid_inv;
@@ -324,7 +331,7 @@ void vertex() {
 		// 再加一点顺风倾斜让受光随草浪变化；GPU 档直接就是世界坡面法线。
 		// P9：tier3 大贴片有真实 NORMAL 数组，用它与坡面法线混合，远景才有体积明暗。
 		vec3 n = (gpu_mode > 0.5) ? normalize(up_n) : vec3(0.0, 1.0, 0.0);
-		if (lod_tier == 3) {
+		if (lod_tier >= 3) {
 			n = normalize(mix(NORMAL, vec3(0.0, 1.0, 0.0), 0.55));
 		}
 		n = mix(n, normalize(vec3(dir2.x, 2.0, dir2.y)), 1.0 - terrain_normal_blend);
@@ -369,7 +376,7 @@ void fragment() {
 	vec3 N = normalize(NORMAL);
 	// P9：tier3 大贴片用法线贴图提供细碎明暗（远景草海不再是一整片平板）。
 	// 世界坐标 UV 保证不同贴片之间法线连续，不会随实例索引跳变。
-	if (lod_tier == 3) {
+	if (lod_tier >= 3) {
 		vec3 nm = texture(patch_normal_tex, v_world * 0.07 + UV * 0.35).rgb * 2.0 - 1.0;
 		N = normalize(N + vec3(nm.x, 0.0, nm.y) * patch_normal_strength * (0.5 + 0.5 * v_h));
 	}
@@ -388,6 +395,27 @@ void fragment() {
 		float edge = 1.0 - smoothstep(far_dist, field_radius,
 				distance(v_world, cam_pos.xz));
 		if (bayer4(FRAGCOORD.xy) > edge) {
+			discard;
+		}
+	} else if (lod_tier == 4) {
+		// P2：300m 远带：与 tier3 淡出区同段交叉（bayer 反相，漏缝互补），远端淡出交给草皮色带/雾。
+		float d4 = distance(v_world, cam_pos.xz);
+		float appear = smoothstep(far_band_in, far_band_in_full, d4);
+		float fade = 1.0 - smoothstep(far_band_out_start, far_band_out, d4);
+		float vis = appear * fade;
+		float b4 = bayer4(FRAGCOORD.xy);
+		if (b4 <= 1.0 - vis) {
+			discard;
+		}
+		// 大贴片单四边形轮廓：按 UV.x 切 6 株草簇，尖顶 + 高低错落（世界坐标给每株相位）。
+		float bx = UV.x * 6.0;
+		float bi = floor(bx);
+		float lx = fract(bx) - 0.5;
+		float bp = gpu_hash2(int(bi) + int(floor(v_world.x * 0.25)) * 3,
+				int(floor(v_world.y * 0.25)) - int(bi) * 7, 417);
+		float bh = 0.62 + 0.38 * bp;
+		float prof = 1.0 - pow(abs(lx) * 2.0, 1.6);
+		if (UV.y > bh * (0.55 + 0.45 * prof)) {
 			discard;
 		}
 	}

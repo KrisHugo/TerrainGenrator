@@ -176,9 +176,9 @@ func _process(_delta: float) -> bool:
 		_check(gen1 >= _gen_before + 1, "rebuild_bookkept",
 				"同中心重建 generation %d→%d" % [_gen_before, gen1])
 		_check(_buffers_equal(_bufs_before, _snapshot_buffers()), "pool_zero_reupload",
-				"同中心重建四档实例池缓冲零重写")
+				"同中心重建各档实例池缓冲零重写")
 		_check(counts1 == _counts_before, "ring_quota_stable",
-				"同中心重建四档株数不变 %s" % str(counts1))
+				"同中心重建各档株数不变 %s" % str(counts1))
 		# 实际移动 1 格（把玩家/相机与世界中心一起挪一格）：环带跟随、缓冲仍零重写。
 		var tile: float = float(sc.get("tile_size"))
 		_player.global_position = _player.global_position + Vector3(tile, 0.0, 0.0)
@@ -201,7 +201,7 @@ func _process(_delta: float) -> bool:
 				"move_1_cell_rings_follow",
 				"移动一格后相机格=%s 环带配额完整" % str(cam2))
 		_check(_buffers_equal(_bufs_before, _snapshot_buffers()), "pool_zero_reupload_after_move",
-				"移动一格后四档实例池缓冲仍零重写")
+				"移动一格后各档实例池缓冲仍零重写")
 		# 4) 高度图耦合：不同 seed 的同点 traits 必须不同
 		var p0: Vector2 = _world.call("grass_traits_at", 12.0, 34.0, 100.0, 0.1)
 		var old_seed: int = _world.seed

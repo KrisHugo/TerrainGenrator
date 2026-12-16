@@ -210,7 +210,10 @@ func _process(_delta: float) -> bool:
 		for i in range(PF_NAMES.size()):
 			_pf_all.append([])
 			_pf_slow.append([])
-		print("FPS_START gpu_rings=4 near_write=%d" % _near_write_now())
+		print("FPS_START gpu_rings=%d near_write=%d far=%d total=%d" % [
+				(_scatter.stats().get("gpu_ring_instances", []) as Array).size(),
+				_near_write_now(), int(_scatter.stats().get("far_instances", 0)),
+				int(_scatter.stats().get("total", 0))])
 		if not _grass_on:
 			_scatter.set_process(false)
 		return false
