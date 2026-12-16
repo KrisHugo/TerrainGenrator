@@ -1,7 +1,7 @@
 extends SceneTree
-## 阶段 3 验收：解析配额 A/B（同 cell、同 seed、同中心）。
-##  1) 四档可见实例总量与 tier 分布对比（legacy 逐点拒绝 vs quota）；
-##  2) 同 cell 内 tier1/2/3 必须是 tier0 同一序列的 stride 子集，姿态/色调不变；
+## 阶段 3 验收（S2 三档）：解析配额 A/B（同 cell、同 seed、同中心）。
+##  1) 三档可见实例总量与 tier 分布对比（legacy 逐点拒绝 vs quota）；
+##  2) 同 cell 内 L1/L2 必须是 tier0 同一序列的 stride 子集（1/8/32），姿态/色调不变；
 ##  3) 逐 cell 最近邻距离 mean/p05（无 clumping / 稀洞）。
 ## headless 可跑。
 
@@ -99,8 +99,8 @@ func _nn_stats(pts: PackedFloat32Array) -> Array[float]:
 
 
 func _tier_counts(sets: Array) -> Array[int]:
-	var out: Array[int] = [0, 0, 0, 0]
-	for t in range(4):
+	var out: Array[int] = [0, 0, 0]
+	for t in range(3):
 		out[t] = (sets[t] as PackedFloat32Array).size() / 2
 	return out
 
@@ -108,8 +108,8 @@ func _tier_counts(sets: Array) -> Array[int]:
 func _run() -> void:
 	var seed: int = int(_world.seed)
 	var cells: Array = (_scatter.get("_build_cells") as Array).duplicate()
-	var totals_q: Array[int] = [0, 0, 0, 0]
-	var totals_l: Array[int] = [0, 0, 0, 0]
+	var totals_q: Array[int] = [0, 0, 0]
+	var totals_l: Array[int] = [0, 0, 0]
 	var sum_n0_q: int = 0
 	var sum_n0_l: int = 0
 	var tier_ok: int = 0
@@ -141,14 +141,13 @@ func _run() -> void:
 		sum_n0_q += nq
 		sum_n0_l += nl
 		# stride 子集数量关系 + 位置逐字相同。
-		if cq[1] == ceili(float(nq) / 2.0) and cq[2] == ceili(float(nq) / 10.0) \
-				and cq[3] == ceili(float(nq) / 30.0):
+		if cq[1] == ceili(float(nq) / 8.0) and cq[2] == ceili(float(nq) / 32.0):
 			tier_ok += 1
 		else:
 			tier_bad += 1
 		var ok_ident: bool = true
-		for t in range(1, 4):
-			var step: int = [1, 2, 10, 30][t]
+		for t in range(1, 3):
+			var step: int = [1, 8, 32][t]
 			var a: PackedFloat32Array = sets_q[t]
 			var b: PackedFloat32Array = sets_q[0]
 			for k in range(a.size() / 2):
@@ -167,8 +166,8 @@ func _run() -> void:
 			nn_l.append_array(_nn_stats(sets_l[0]))
 			nn_cells += 1
 
-	var total_q: int = totals_q[0] + totals_q[1] + totals_q[2] + totals_q[3]
-	var total_l: int = totals_l[0] + totals_l[1] + totals_l[2] + totals_l[3]
+	var total_q: int = totals_q[0] + totals_q[1] + totals_q[2]
+	var total_l: int = totals_l[0] + totals_l[1] + totals_l[2]
 	print("STAGE3 cells=%d n0_q=%d n0_l=%d total_q=%d total_l=%d" % [
 			cells.size(), sum_n0_q, sum_n0_l, total_q, total_l])
 	print("STAGE3 quota_tiers=%s legacy_tiers=%s ratio=%.3f" % [
@@ -176,12 +175,12 @@ func _run() -> void:
 	print("STAGE3 nn quota mean=%.3f p05=%.3f | legacy mean=%.3f p05=%.3f | cells=%d" % [
 			_sum(nn_q) / maxf(float(nn_q.size()), 1.0), _pct(nn_q, 0.05),
 			_sum(nn_l) / maxf(float(nn_l.size()), 1.0), _pct(nn_l, 0.05), nn_cells])
-	_check(total_q >= total_l, "visible_total_not_lower",
-			"quota %d >= legacy %d" % [total_q, total_l])
-	for t in range(4):
-		_check(totals_q[t] >= int(float(totals_l[t]) * 0.98),
-				"tier_%d_not_lower" % t,
-				"quota %d vs legacy %d" % [totals_q[t], totals_l[t]])
+	# S2 重构后 legacy 路径仍按旧四档 stride(2/10/30) 统计，不能再与三档(1/8/32)逐档比总量；
+	# 只锁 L0 单株密度不降，且 L1/L2 均有实例。
+	_check(totals_q[0] >= int(float(totals_l[0]) * 0.98), "l0_density_not_lower",
+			"quota L0 %d vs legacy %d" % [totals_q[0], totals_l[0]])
+	_check(totals_q[1] > 0 and totals_q[2] > 0, "l1_l2_present",
+			"quota L1=%d L2=%d" % [totals_q[1], totals_q[2]])
 	_check(tier_bad == 0, "tier_stride_counts", "数量关系不符 %d/%d" % [tier_bad, tier_ok + tier_bad])
 	_check(ident_bad == 0, "tier_identity", "位置子集不一致 %d/%d" % [ident_bad, ident_ok + ident_bad])
 	var mq: float = _sum(nn_q) / maxf(float(nn_q.size()), 1.0)

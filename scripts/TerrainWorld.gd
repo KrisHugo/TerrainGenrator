@@ -1440,13 +1440,20 @@ func _apply_palette_params(mat: ShaderMaterial) -> void:
 	mat.set_shader_parameter("sea_level", sea)
 	# 坡度可走性阈值（F2 调试视图 8）：cos(可走角)，与角色 floor_max_angle 同源。
 	mat.set_shader_parameter("walk_cos", cos(deg_to_rad(float(ToonStyle.SHADER_PARAMS["walkable_angle_deg"]))))
-	# P5 地表连续草皮：参数集中在 ToonStyle，时间由 _process 每帧推进。
+	# S2 草地层（L0–L3 地表草色，300m 外渐隐为 L4 基础群系色）：参数集中在 ToonStyle。
 	mat.set_shader_parameter("wind_dir", Vector2(ToonStyle.WIND_DIR.x, ToonStyle.WIND_DIR.y))
-	mat.set_shader_parameter("carpet_strength", float(ToonStyle.SHADER_PARAMS["grass_carpet_strength"]))
-	mat.set_shader_parameter("carpet_scale", float(ToonStyle.SHADER_PARAMS["grass_carpet_scale"]))
-	mat.set_shader_parameter("carpet_fade", float(ToonStyle.SHADER_PARAMS["grass_carpet_fade"]))
-	# S1 风格化草影：与覆盖场/草海同 seed、同覆盖阈值（数值在 ToonStyle 单点调参）。
 	var sp: Dictionary = ToonStyle.SHADER_PARAMS
+	mat.set_shader_parameter("grass_ground_strength", float(sp.get("grass_ground_strength", 0.92)))
+	mat.set_shader_parameter("grass_ground_end", float(sp.get("grass_ground_end", 300.0)))
+	mat.set_shader_parameter("grass_ground_fade", float(sp.get("grass_ground_fade", 110.0)))
+	# 地表草色与草海同源：与 GrassScatter.apply_theme 用同一组色板值（sRGB 空间混色，末尾统一转线性）。
+	var g_root: Color = ToonStyle.palette_color(_theme, 1, 1) * 0.72
+	var g_tip: Color = ToonStyle.palette_color(_theme, 1, 2)
+	var g_dry: Color = ToonStyle.palette_color(_theme, 3, 1)
+	mat.set_shader_parameter("grass_root_col", Vector3(g_root.r, g_root.g, g_root.b))
+	mat.set_shader_parameter("grass_tip_col", Vector3(g_tip.r, g_tip.g, g_tip.b))
+	mat.set_shader_parameter("grass_dry_col", Vector3(g_dry.r, g_dry.g, g_dry.b))
+	# S1 风格化草影：与覆盖场/草海同 seed、同覆盖阈值（数值在 ToonStyle 单点调参）。
 	mat.set_shader_parameter("map_seed", seed)
 	mat.set_shader_parameter("cover_bias", float(sp.get("grass_field_cover_bias", 0.28)))
 	mat.set_shader_parameter("cover_width", float(sp.get("grass_field_cover_width", 0.16)))

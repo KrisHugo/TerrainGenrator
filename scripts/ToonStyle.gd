@@ -132,10 +132,10 @@ const SHADER_PARAMS: Dictionary = {
 	"grass_fade_far": 1100.0,   # 整株塌平消失距离
 	"grass_alpha_edge": 0.82,   # 中远景 alpha clip 削叶阈值
 	"grass_gust": 0.35,         # 稀疏草装饰的阵风场强度
-	# P5 连片草地：草皮底纹 + 高密度近景草丛
-	"grass_carpet_strength": 0.45,  # 地表连续草色带强度（只做背景色，草海靠真叶片）
-	"grass_carpet_scale": 0.085,    # 草皮低频色块频率（噪声周期 ~12m，禁止 0.3m 高频糊块）
-	"grass_carpet_fade": 300.0,     # 草皮色块随距离淡出（远环只留群系色）
+	# S2 草地层（地形底色，覆盖 L0–L3 草区；300m 外渐隐回基础群系色 L4）
+	"grass_ground_strength": 0.92,  # 草色地表混入强度（与草叶同色板）
+	"grass_ground_end": 300.0,      # 草地层结束距离（m，L3 100–300m 纯地形）
+	"grass_ground_fade": 110.0,     # 结束前渐隐宽度（m，190→300m 草地层渐隐交回 L4 基础群系色）
 	"grass_field_step": 2.4,        # 近景草皮格距（米；每个实例是一整块密草）
 	"grass_field_radius": 175.0,    # 高密度草丛覆盖半径
 	"grass_field_chunk": 87.5,      # 草丛分块尺寸（视锥剔除粒度）

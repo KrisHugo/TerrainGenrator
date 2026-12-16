@@ -57,21 +57,12 @@ uniform float terrain_normal_blend = 0.75; // 草法线向地形法线（实例 
 uniform vec3 fog_color : source_color = vec3(0.74, 0.85, 0.91);
 uniform float fog_near = 120.0;
 uniform float fog_far = 880.0;
-uniform float far_dist = 78.0;      // P0-2：tier3 渐隐起点（GrassScatter.lod_far）
-uniform float field_radius = 104.0; // P0-2：草海外缘（GrassScatter.radius）
-// P2：300m 远景大贴片带 —— 在 78~104m 段与 tier3 交叉淡入，260~300m 淡出到草皮色带。
-uniform float far_band_in = 78.0;
-uniform float far_band_in_full = 104.0;
-uniform float far_band_out_start = 252.0;
-uniform float far_band_out = 300.0;
-// P9：tier3 远景贴片的切线空间法线贴图（由 GrassScatter 程序生成，无外部资源）
-uniform sampler2D patch_normal_tex : hint_default_white, repeat_enable;
-uniform float patch_normal_strength = 0.55;
+// S2：L2 低模 patch 淡出起点（GrassScatter.lod_far=100m）；100m 外交给地形草地层。
+uniform float far_dist = 100.0;
 
-// ---- 任务 2 保留：LOD 贴片裁切 ----
+// ---- LOD 档位（S2：每档一种表示）----
+// 0 = L0 单株草 / 1 = L1 草簇卡 / 2 = L2 低模草丛 patch
 uniform int lod_tier = 0;
-uniform float near_dist = 15.0;
-uniform float mid_dist = 40.0;
 uniform vec2 field_origin = vec2(0.0);
 uniform vec3 cam_pos = vec3(0.0);
 
@@ -96,6 +87,7 @@ uniform float gpu_grid_n = 2.0;
 
 varying float v_h;        // UV.y 高度权重（根 0 → 尖 1）
 varying float v_tint;     // 逐株色调
+varying float v_btint;    // L1/L2 顶点色逐株色调偏移（0..1）
 varying vec2 v_world;     // 世界 XZ
 varying float v_wind;     // 本株风强，供 wind shadow 使用
 
@@ -175,6 +167,8 @@ void vertex() {
 	float phase_r = INSTANCE_CUSTOM.r;
 	float tint_g = INSTANCE_CUSTOM.g;
 	vec2 wpos = field_origin + INSTANCE_CUSTOM.ba;
+	// S2：L1/L2 低模用顶点色 r 做逐株色调扰动（不再靠逐株独立风相位区分）。
+	v_btint = clamp(COLOR.r, 0.0, 1.0);
 	vec3 origin;
 	vec3 up_n = vec3(0.0, 1.0, 0.0);
 	bool gpu_invalid = false;
@@ -291,14 +285,18 @@ void vertex() {
 
 		// ---- 抖动层：sin(TIME*15 + phase)，相位来自世界坐标 hash（非 INSTANCE_ID）----
 		// phase_r 是烘焙时按世界坐标 hash 写入的，邻株天然不同步。
+		// S2：L0 逐株抖动；L1 草簇只保留很弱的卡级抖动；L2 低模 patch 关掉逐株抖动，只留整体阵风。
+		float tier_jit = lod_tier == 0 ? 1.0 : (lod_tier == 1 ? 0.28 : 0.0);
+		float tier_bend = lod_tier == 0 ? 1.0 : (lod_tier == 1 ? 0.72 : 0.50);
 		float phase = phase_r * TAU;
 		float jitter = sin(wt * jitter_speed + phase);
 		float jitter01 = 0.5 + 0.5 * jitter;                 // (-1,1) → (0,1)：只倒下回摆，不左右对称甩
+		jitter01 = mix(0.5, jitter01, tier_jit);
 
 		// ---- 合成弯曲量（始终 ≥0：顺风向倒下，绝不反向）----
 		float bend = wind_strength * wind_enabled
 			* mix(1.0 - gust_strength, 1.0, gust01)
-			* mix(1.0 - jitter_strength, 1.0, jitter01);
+			* mix(1.0 - jitter_strength, 1.0, jitter01) * tier_bend;
 
 		// ---- P9 飓风：周期门控 × 时间钟形包络 × 空间行进波前 ----
 		// 周期哈希决定该周期是否出现、峰值时刻与强度倍率 —— 偶发而非每周期都来。
@@ -316,7 +314,7 @@ void vertex() {
 		float band = smoothstep(0.05, 0.85, front);
 		float hurricane = hurricane_on * wind_enabled * fire * envelope * band
 			* hurricane_strength * (0.75 + 0.5 * cycle_hash(cyc + 7.0));
-		bend += hurricane;                               // 与常态风同向，绝不反向
+		bend += hurricane * tier_bend;                   // 与常态风同向，绝不反向
 		v_wind = bend;
 
 		// ---- 三次贝塞尔剖面：p0 根(0) / p1 根+刚度 / p2 根+风向×弯曲 / p3 尖端 ----
@@ -335,8 +333,9 @@ void vertex() {
 		// 再加一点顺风倾斜让受光随草浪变化；GPU 档直接就是世界坡面法线。
 		// P9：tier3 大贴片有真实 NORMAL 数组，用它与坡面法线混合，远景才有体积明暗。
 		vec3 n = (gpu_mode > 0.5) ? normalize(up_n) : vec3(0.0, 1.0, 0.0);
-		if (lod_tier >= 3) {
-			n = normalize(mix(NORMAL, vec3(0.0, 1.0, 0.0), 0.55));
+		if (lod_tier >= 1) {
+			// S2：L1/L2 低模用 mesh 自带法线（每株/每卡不同朝向）与坡面法线混合，避免整块平板感。
+			n = normalize(mix(NORMAL, vec3(0.0, 1.0, 0.0), 0.35));
 		}
 		n = mix(n, normalize(vec3(dir2.x, 2.0, dir2.y)), 1.0 - terrain_normal_blend);
 		NORMAL = n;
@@ -344,22 +343,16 @@ void vertex() {
 }
 
 void fragment() {
-	// 任务 2 的 tier2 贴片：随距离渐强 Alpha Clip（discard 在 shadow pass 同样生效）。
-	if (lod_tier == 2) {
-		float d = distance(v_world, cam_pos.xz);
-		float far_k = smoothstep(mid_dist, mid_dist + 14.0, d);
-		float taper = mix(0.48, 0.018, UV.y) * (1.0 - 0.55 * far_k);
-		if (abs(UV.x - 0.5) > taper) {
-			discard;
-		}
-	}
-
 	// ---- 双色梯度 + 噪声枯斑（与地表共用 fbm 的同一世界坐标）----
 	vec3 col = mix(root_color, tip_color, smoothstep(0.0, 0.92, v_h));
 	float patch = fbm(v_world * noise_scale + vec2(3.7, 9.2));
 	float dry = smoothstep(0.55, 0.78, patch) * dry_amount;
 	col = mix(col, dry_color, dry * (0.35 + 0.65 * v_h));
 	col *= mix(0.88, 1.12, v_tint);
+	// S2：L1/L2 用顶点色做逐株色调/明暗扰动（代替逐株风相位带来的差异）。
+	if (lod_tier >= 1) {
+		col *= mix(0.80, 1.16, v_btint);
+	}
 
 	// ---- 底部 AO：任务书写 pow(UV.y,5)，其 UV 约定为根=1；本工程根=0，
 	//      故用 pow(1-UV.y,5) 表达同一“根暗尖亮”意图。----
@@ -398,12 +391,6 @@ void fragment() {
 	float upper = smoothstep(0.45, 0.95, v_h);
 	vec3 V = normalize(VIEW);
 	vec3 N = normalize(NORMAL);
-	// P9：tier3 大贴片用法线贴图提供细碎明暗（远景草海不再是一整片平板）。
-	// 世界坐标 UV 保证不同贴片之间法线连续，不会随实例索引跳变。
-	if (lod_tier >= 3) {
-		vec3 nm = texture(patch_normal_tex, v_world * 0.07 + UV * 0.35).rgb * 2.0 - 1.0;
-		N = normalize(N + vec3(nm.x, 0.0, nm.y) * patch_normal_strength * (0.5 + 0.5 * v_h));
-	}
 	if (!FRONT_FACING) {
 		N = -N;
 	}
@@ -413,33 +400,12 @@ void fragment() {
 	float fres = pow(1.0 - abs(dot(N, V)), fresnel_power) * upper * fresnel_strength;
 	EMISSION += tip_color * sss + rim_color * fres;
 
-	// ---- P0-2：tier3（far_dist~field_radius，默认 78~104m）dither 渐隐 ----
-	// 硬边界会整排 pop；用屏幕空间 bayer 把远缘打散成密度渐降，露出地表草皮色。
-	if (lod_tier == 3) {
-		float edge = 1.0 - smoothstep(far_dist, field_radius,
-				distance(v_world, cam_pos.xz));
-		if (bayer4(FRAGCOORD.xy) > edge) {
-			discard;
-		}
-	} else if (lod_tier == 4) {
-		// P2：300m 远带：与 tier3 淡出区同段交叉（bayer 反相，漏缝互补），远端淡出交给草皮色带/雾。
-		float d4 = distance(v_world, cam_pos.xz);
-		float appear = smoothstep(far_band_in, far_band_in_full, d4);
-		float fade = 1.0 - smoothstep(far_band_out_start, far_band_out, d4);
-		float vis = appear * fade;
-		float b4 = bayer4(FRAGCOORD.xy);
-		if (b4 <= 1.0 - vis) {
-			discard;
-		}
-		// 大贴片单四边形轮廓：按 UV.x 切 6 株草簇，尖顶 + 高低错落（世界坐标给每株相位）。
-		float bx = UV.x * 6.0;
-		float bi = floor(bx);
-		float lx = fract(bx) - 0.5;
-		float bp = gpu_hash2(int(bi) + int(floor(v_world.x * 0.25)) * 3,
-				int(floor(v_world.y * 0.25)) - int(bi) * 7, 417);
-		float bh = 0.62 + 0.38 * bp;
-		float prof = 1.0 - pow(abs(lx) * 2.0, 1.6);
-		if (UV.y > bh * (0.55 + 0.45 * prof)) {
+	// ---- S2：L2 低模 patch 在 74~100m 用屏幕空间 bayer 渐隐 ----
+	// 100m 外不画草几何，由地形着色器的草地层（L3，100–300m）无缝接住；不用整排 pop。
+	if (lod_tier == 2) {
+		float d2 = distance(v_world, cam_pos.xz);
+		float fade2 = 1.0 - smoothstep(far_dist - 26.0, far_dist, d2);
+		if (bayer4(FRAGCOORD.xy) > fade2) {
 			discard;
 		}
 	}
@@ -447,8 +413,8 @@ void fragment() {
 	// ---- P0-1 全链路大气透视 ----
 	// 距离雾：与地形/水面同一 fog_near/fog_far。ALBEDO 压向 0、EMISSION 抬向雾色，
 	// 让远处草在保留轮廓的同时收敛到雾色，夜间因雾色走 source_color 不会泛白。
+	// S2：连续雾（与地形一致；原 6 档量化在俯视时会出现同心色弧）。
 	float fog_k = smoothstep(fog_near, fog_far, distance(v_world, cam_pos.xz));
-	fog_k = floor(fog_k * 6.0 + 0.5) / 6.0;  // 与地形一致的 6 档色带量化
 	ALBEDO *= (1.0 - fog_k);
 	EMISSION = mix(EMISSION, fog_color, fog_k);
 

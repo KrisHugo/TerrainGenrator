@@ -41,7 +41,7 @@ func _initialize() -> void:
 		elif arg.begins_with("--cull="):
 			cull_on = int(arg.substr(7)) == 1
 	# 200×200m 覆盖：radius 提到 104m；caps 保持 1M 级（不降密度，仅视锥剔除）
-	s.set("radius", 104.0)
+	s.set("radius", 100.0)
 	s.set("frustum_cull", cull_on)
 	s.set("decimation_mode", _mode)
 	root.add_child(s)

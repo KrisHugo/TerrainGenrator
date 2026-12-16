@@ -2,7 +2,9 @@ extends SceneTree
 ## P9 五项草地增强验收（无头）：
 ##  1) 缓存：同一中心重复 rebuild 命中缓存、槽位不重建；移动一格只重建少量 cell。
 ##  2) 并行：worker_count>1，add_group_task 完成且结果与串行一致（确定性）。
-##  3) 远景 LOD：tier3 大贴片存在且带 NORMAL、法线贴图、shader 消费 uniform。
+##  3) 远景 LOD（S2 重构后）：三档几何 L0 单株 / L1 草簇卡 / L2 低模 patch 均在，
+##     shader lod_tier 0/1/2 分支存在，L2 在 74→100m 渐隐、100m 外不再画草几何；
+##     L3 100–300m 由地形草地层接管（toon_terrain 含 grass_ground_* / grass_root_col）。
 ##  4) 高度图耦合：grass_traits_at 随 seed/坡度/海拔变化；stats 显示耦合开启。
 ##  5) 飓风：shader 含周期门控/包络/波前关风归零；两 shader 参数同步。
 ## 用法：Godot --headless --path . --script res://tools/verify_p9_grass.gd
@@ -82,12 +84,22 @@ func _initialize() -> void:
 	var tw: String = _read("res://scripts/TerrainWorld.gd")
 	var ts: String = _read("res://shaders/toon_terrain.gdshader")
 
-	# 3) 远景法线贴片
-	_check(gw.contains("lod_tier == 3"), "far_tier_branch", "grass_wind 有 tier3 分支")
-	_check(gw.contains("patch_normal_tex"), "far_normal_map", "tier3 采样法线贴图")
-	_check(gs.contains("Tier3_FarNormalPatch"), "far_tier_mesh", "GrassScatter 创建 tier3 贴片层")
-	_check(gs.contains("ARRAY_NORMAL"), "far_mesh_normal", "贴片网格写入 NORMAL 数组")
-	_check(gs.contains("max_tier3"), "far_tier_cap", "tier3 独立容量上限")
+	# 3) S2 三档 LOD 几何 + L3 地形草地层
+	_check(gw.contains("lod_tier == 1") and gw.contains("lod_tier == 2"),
+			"lod_tier_branches", "grass_wind 有 L1/L2 档位分支")
+	_check(gw.contains("fade2") and gw.contains("far_dist"), "l2_fade_out",
+			"L2 近 100m dither 渐隐（far_dist）")
+	_check(not gw.contains("patch_normal_tex") and not gw.contains("far_band"),
+			"old_far_removed", "旧远带法线贴图/混合分支已移除")
+	_check(gs.contains("GrassLODMeshes.build_clump") and gs.contains("GrassLODMeshes.build_patch"),
+			"lod_meshes_wired", "GrassScatter 接入 L1 草簇卡 / L2 低模 patch")
+	_check(gs.contains("const TIER_COUNT: int = 3") and not gs.contains("FAR_INDEX"),
+			"three_tiers_only", "TIER_COUNT=3 且无 FAR_INDEX 远带")
+	_check(ts.contains("grass_ground_strength") and ts.contains("grass_root_col")
+			and ts.contains("grass_ground_end"), "l3_terrain_grass_layer",
+			"地形 L3 草地层着色存在")
+	_check(tw.contains("grass_root_col") and tw.contains("grass_ground_strength"),
+			"l3_palette_sync", "TerrainWorld 注入与草叶同源色板")
 
 	# 5) 飓风
 	_check(gw.contains("cycle_hash"), "hurricane_cycle_gate", "周期哈希门控（偶发）")
@@ -140,8 +152,8 @@ func _process(_delta: float) -> bool:
 			return false
 		var g: Dictionary = _high.stats()
 		print("P9 settled total=", g["total"], " tiers=", str(g["tiers"]))
-		_check(int(g["tiers"][3]) > 0, "far_tier_populated",
-			"tier3 远景贴片有实例=%d" % int(g["tiers"][3]))
+		_check(int(g["tiers"][2]) > 0, "lod_tiers_populated",
+			"三档实例 tiers=%s" % str(g["tiers"]))
 		_check(bool(g.get("height_coupling", false)), "coupling_enabled", "stats 报告耦合开启")
 		_check(int(g.get("workers", 1)) > 1, "parallel_workers", "并行 worker 数=%d" % int(g["workers"]))
 		_step_frame = _f

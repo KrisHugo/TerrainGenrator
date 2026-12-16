@@ -15,35 +15,33 @@ extends Node3D
 ## 密度配额 n0 由后台 worker 线程组按相机邻域预取 CoverageField 并缓存。
 ## 旧的逐格点集槽位表 / 整档缓冲 / 合并上传 / 近景急件通道整套已移除。
 ##
-## P10（P2）：再补一条 300m 远景大贴片带（第 5 个常驻环带，24m 粗格 × 48 席大贴片：
-## 7.2m×2.4m、2 片十字单四边形，着色器按 UV 剪 6 株草簇剪影）；78→104m 与 tier3 淡出段
-## 同像素 bayer 反相交叉淡入，252→300m 淡出交给地形草皮色带/雾。同时高度/生长网格
-## 改为 8m 步距、覆盖 408m 半径（103×103），并把首轮网格排到地形高度环就绪之后再建
-## （避免对未就绪的环逐点回退昂贵解析高度，冷启动首轮网格约 0.28s、hg_fallback=0）。
+## P10 S2（LOD 重构）：按距离换「表示」，不再同一 mesh 降面，也不再有远景大贴片散点带：
+##   L0  0–15m   单株草（GrassBladeMesh：2 片十字叶，逐株风 + 弯曲）
+##   L1  15–40m  草簇卡（GrassLODMeshes.build_clump：2 片十字卡 × 6 株/卡，顶点色扰动，卡级风）
+##   L2  40–100m 低模草丛 patch（build_patch：3 片 60° 交叉 × 7 片宽叶，84→100m dither 渐隐）
+##   L3  100–300m 不画草几何：交给地形着色器的草地层（同覆盖场 + 多尺度草色团块）
+##   L4  300m+   完全交给地形基础群系色
+## 三条几何环带常驻 GPU 环带：格数 25/104/448，stride 1/8/32，席位 1600/200/50，
+## 池 40000/20800/22400；环带配额、密度后台预取、高度网格 8m 步距（覆盖 100m 环带）。
 
 const GrassBladeMesh := preload("res://scripts/GrassBladeMesh.gd")
+const GrassLODMeshes := preload("res://scripts/GrassLODMeshes.gd")
 const ToonStyle := preload("res://scripts/ToonStyle.gd")
 const CoverageField := preload("res://scripts/CoverageField.gd")
 const PATTERN_PATH := "res://assets/grass_poisson_8m.bin"
 const CHUNK_PATH := "res://assets/grass_chunks_8m.bin"
 const SHADER_PATH := "res://shaders/grass_wind.gdshader"
 const FLOATS_PER: int = 16  # xaxis3 yaxis3 zaxis3 origin3 + phase, tint, wx, wz
-const TIER_COUNT: int = 4
-## P10 P2：第 5 个常驻环带（_gpu_rings/FAR_INDEX）= 300m 远景大贴片带。
-## 粗格 24m（3×8m）一簇 × 最多 48 片大贴片；格数 528、池 25344。
-const FAR_INDEX: int = 4
-const FAR_CELL_M: float = 24.0
-const FAR_SEATS: int = 48
-## 远景带在「粗格 metric」下的近界：gap>70m 才收粗格，铺到 tier3 78→104m 渐隐段。
-const FAR_GAP_MIN: float = 70.0
-## B2/P2：一个量化块（8 cell = 64m）切成 8 个格间距 → 网格步距 = tile_size = 8m，
-## 覆盖 300m 远带 + 64m 量化块 + 24m 粗格余量后为 103×103（步距整数倍，跨块重叠区逐点对齐）。
+const TIER_COUNT: int = 3
+## 量化块（8 cell = 64m）切成 8 个格间距 → 网格步距 = tile_size = 8m，
+## 覆盖 100m 环带 + 64m 量化块 + 边距后约 47×47（步距整数倍，跨块重叠区逐点对齐）。
 const GRID_LATTICE_PER_QUANT: int = 8
 ## 阶段 3：解析配额。40×40 均匀网格作位置骨架，第 k 株只由 (cell, k) 决定，
-## tier 不进入位置 hash；四档共用同一序列，按 stride 1/2/10/30 取子集。
+## tier 不进入位置 hash；三档共用同一序列，按 stride 1/8/32 取子集（L1 草簇 200 席/格，
+## L2 低模 patch 50 席/格）。
 const QUOTA_GRID: int = 40
 const MAX_PER_CELL: int = 1600
-const QUOTA_STEPS: Array[int] = [1, 2, 10, 30]
+const QUOTA_STEPS: Array[int] = [1, 8, 32]
 const QUOTA_PERM_COUNT: int = 4
 ## P10 P1：密度缓存比最外环多预取 1 圈，移动一格时外环新格已提前算好。
 const GPU_DENSE_PREFETCH: int = 1
@@ -52,13 +50,11 @@ const GPU_DENSE_PREFETCH: int = 1
 @export var height_map: Texture2D
 @export var terrain_rect: Rect2 = Rect2(-128.0, -128.0, 256.0, 256.0)
 @export var tile_size: float = 8.0
-@export var radius: float = 104.0
-## P2：远景大贴片带外缘（米）。设为 0 可关闭远带（只保留 0~104m 四档）。
-@export var far_radius: float = 300.0
+@export var radius: float = 100.0
 @export var density: float = 800.0
 @export var lod_near: float = 15.0
 @export var lod_mid: float = 40.0
-@export var lod_far: float = 78.0      # P9：tier2 卡片的远界，之外走 tier3 法线贴片
+@export var lod_far: float = 100.0     # S2：低模 patch 环带外缘，之外交给地形草地层（100–300m）
 @export var height_scale: float = 87.12
 @export var base_height: float = 579.77
 @export var max_tier0: int = 520000
@@ -142,7 +138,7 @@ var _gpu_ready: bool = false
 var _gpu_grid_tex: ImageTexture = null
 var _gpu_perm_tex: ImageTexture = null
 ## 每档：{tier,cells,cellset,stride,seats,pool,mm,node,mat,tex,origin,cam_key,cell_m,instances,missing,dirty}
-## 前 4 项是近景四档（8m 格），第 5 项（FAR_INDEX）是 300m 远景带（24m 粗格）。
+## L0 单株草 / L1 草簇卡 / L2 低模草丛 patch（三条环带均是 8m 格）。
 var _gpu_rings: Array = []
 var _gpu_mm: MultiMesh = null             # tier0 实例池（兼容旧字段）
 var _gpu_mat: ShaderMaterial = null       # tier0 材质（兼容旧字段）
@@ -224,13 +220,11 @@ func _reprepare_runtime() -> void:
 	if q == _rt_quant:
 		return
 	_rt_quant = q
-	# P10 P2：网格要覆盖 300m 远带（粗格 24m）+ 8 格量化块最大偏移（64m）+ 边距。
-	# 步距改为 8m（GRID_LATTICE_PER_QUANT=8）：pad=408m、103×103（约 0.19s 首建）。
+	# S2：网格覆盖 L0–L2 几何环带（半径 100m）+ 8 格量化块最大偏移（64m）+ 边距。
+	# 步距 8m（GRID_LATTICE_PER_QUANT=8）：pad≈184m、47×47（约 0.02s 首建）；
 	# pad 仍是格步长整数倍，所以重叠区格点世界坐标与旧格完全一致（可逐点复用）。
 	var step: float = tile_size * float(grid_quant_cells) / float(GRID_LATTICE_PER_QUANT)
 	var reach: float = radius
-	if far_radius > 0.0:
-		reach = maxf(reach, far_radius + FAR_CELL_M)
 	var pad_raw: float = reach + float(grid_quant_cells) * tile_size + tile_size * 2.0
 	var pad: float = ceili(pad_raw / step) * step
 	var origin := Vector2(
@@ -292,23 +286,6 @@ func _ready() -> void:
 			" gpu_rings=", _gpu_rings.size())
 
 
-## P9：程序化 64×64 切线空间法线贴图（供 tier3 大贴片使用，无外部资产依赖）。
-func _make_normal_map() -> ImageTexture:
-	var n: int = 64
-	var img: Image = Image.create(n, n, false, Image.FORMAT_RGB8)
-	var h := func(x: int, y: int) -> float:
-		var xx: float = float((x + n) % n) / 8.0
-		var yy: float = float((y + n) % n) / 8.0
-		return TerrainKernel.value_noise(xx, yy, 1907)
-	for y in range(n):
-		for x in range(n):
-			var dx: float = h.call(x + 1, y) - h.call(x - 1, y)
-			var dy: float = h.call(x, y + 1) - h.call(x, y - 1)
-			var v: Vector3 = Vector3(-dx * 2.2, -dy * 2.2, 1.0).normalized()
-			img.set_pixel(x, y, Color(v.x * 0.5 + 0.5, v.y * 0.5 + 0.5, v.z * 0.5 + 0.5, 1.0))
-	return ImageTexture.create_from_image(img)
-
-
 func _load_chunk_index() -> void:
 	var f: FileAccess = FileAccess.open(CHUNK_PATH, FileAccess.READ)
 	if f == null:
@@ -333,26 +310,24 @@ func _load_chunk_index() -> void:
 	f.close()
 
 
-## P9：tier3 大贴片带 NORMAL；tier0 用真草叶；tier1/2 保持旧几何。
-## P2：第 5 档（300m 远带）用更省的大贴片：2 片十字交叉 × 单四边形（4 顶点/片）。
+## S2：三档三套几何 —— L0 单株真草叶 / L1 草簇卡 / L2 低模草丛 patch。
 func _tier_mesh(t: int) -> ArrayMesh:
-	if t == FAR_INDEX:
-		return _far_patch_mesh()
-	if use_l1_blade and t == 0:
+	if t == 1:
+		return GrassLODMeshes.build_clump()
+	if t == 2:
+		return GrassLODMeshes.build_patch()
+	if use_l1_blade:
 		return GrassBladeMesh.build()
+	# 兜底（关 use_l1_blade 时的极简 L0：2 片交叉窄叶带）。
 	var verts := PackedVector3Array()
 	var norms := PackedVector3Array()
 	var uvs := PackedVector2Array()
 	var cols := PackedColorArray()
 	var idx := PackedInt32Array()
-	# P9：tier3 = 3 片交叉大贴片（2.6m 宽 × 1.1m 高），带逐片法线。
-	var planes: int = [2, 3, 1, 3][t]
-	var rings: int = [4, 1, 1, 2][t]
-	var half_width: float = 0.04 if use_l1_blade else 0.5
-	var blade_height: float = 1.2 if use_l1_blade else 1.0
-	if t == 3:
-		half_width = 1.3
-		blade_height = 1.1
+	var planes: int = 2
+	var rings: int = 4
+	var half_width: float = 0.5
+	var blade_height: float = 1.0
 	for b in range(planes):
 		var a: float = float(b) * TAU / float(planes)
 		var nx: float = cos(a)
@@ -380,47 +355,6 @@ func _tier_mesh(t: int) -> ArrayMesh:
 			idx.append_array([q, q + 1, q + 2, q + 1, q + 3, q + 2])
 		var last: int = base + (rings - 1) * 2
 		idx.append_array([last, last + 1, tip])
-	var arrays: Array = []
-	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = verts
-	arrays[Mesh.ARRAY_NORMAL] = norms
-	arrays[Mesh.ARRAY_TEX_UV] = uvs
-	arrays[Mesh.ARRAY_COLOR] = cols
-	arrays[Mesh.ARRAY_INDEX] = idx
-	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	return mesh
-
-
-## P2：300m 远景大贴片（4 顶点/片）：2 片十字交叉单四边形，7.2m 宽 × 2.4m 高。
-## 轮廓由着色器 lod_tier==4 分支按 UV 剪出 6 株草簇剪影（尖顶 + 高低错落），不是实心矩形。
-## UV.y 仍是根 0 → 尖 1；法线数组供着色器混合地形法线 + 程序法线贴图。
-func _far_patch_mesh() -> ArrayMesh:
-	var verts := PackedVector3Array()
-	var norms := PackedVector3Array()
-	var uvs := PackedVector2Array()
-	var cols := PackedColorArray()
-	var idx := PackedInt32Array()
-	var planes: int = 2
-	var half_width: float = 3.6
-	var blade_height: float = 2.4
-	for b in range(planes):
-		var a: float = float(b) * TAU / float(planes)
-		var nx: float = cos(a)
-		var nz: float = sin(a)
-		var right: Vector3 = Vector3(nx, 0.0, nz) * half_width
-		var nn: Vector3 = Vector3(nx * 0.35, 1.0, nz * 0.35).normalized()
-		var base: int = verts.size()
-		verts.append(-right)
-		verts.append(right)
-		verts.append(-right + Vector3.UP * blade_height)
-		verts.append(right + Vector3.UP * blade_height)
-		uvs.append_array([Vector2(0.0, 0.0), Vector2(1.0, 0.0),
-				Vector2(0.0, 1.0), Vector2(1.0, 1.0)])
-		cols.append_array([Color(0.0, 0.0, 0.0, 1.0), Color(0.0, 1.0, 0.0, 1.0),
-				Color(1.0, 0.0, 0.0, 1.0), Color(1.0, 1.0, 0.0, 1.0)])
-		norms.append_array([nn, nn, nn, nn])
-		idx.append_array([base, base + 1, base + 2, base + 1, base + 3, base + 2])
 	var arrays: Array = []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = verts
@@ -912,7 +846,7 @@ func _reset_cache() -> void:
 	_grid_dirty = true
 
 
-## gap 定义：切比雪夫距离 -1 格，再乘格距（与旧 _tier_for 完全一致）。
+## gap 定义：切比雪夫距离 -1 格，再乘格距；L0 ≤15m / L1 ≤40m / L2 ≤100m，之外 -1。
 func _tier_for_rel(dx: int, dz: int) -> int:
 	var gap: float = Vector2(
 		float(maxi(absi(dx) - 1, 0)),
@@ -923,8 +857,6 @@ func _tier_for_rel(dx: int, dz: int) -> int:
 		return 1
 	if gap <= lod_far:
 		return 2
-	if gap <= radius:
-		return 3
 	return -1
 
 
@@ -932,12 +864,11 @@ func _tier_for(cell: Vector2i) -> int:
 	return _tier_for_rel(cell.x - _center.x, cell.y - _center.y)
 
 
-## 四档近景环带 + 第 5 条 300m 远景大贴片带（粗格 24m）。每档席位上限：
-## 近景 tier0 1600 / tier1 800 / tier2 160 / tier3 54（按 stride 1/2/10/30）；
-## 远景带 48 席大贴片（stride=1，n0 由该粗格中心 8m CoverageField 采样换算 0..FAR_SEATS）。
+## 三条几何环带（8m 格）：L0 单株 1600 席/格、L1 草簇卡 200 席/格（stride 8）、
+## L2 低模 patch 50 席/格（stride 32）。格数 25 / 104 / 448，池 40000 / 20800 / 22400。
 ## 世界位置只由 (格, 序号) 决定，所以环带随相机平移不需要重写实例缓冲。
 func _build_ring_defs() -> Array:
-	var defs: Array = [[], [], [], []]
+	var defs: Array = [[], [], []]
 	var span: int = ceili(radius / tile_size)
 	for dz in range(-span, span + 1):
 		for dx in range(-span, span + 1):
@@ -963,37 +894,11 @@ func _build_ring_defs() -> Array:
 			"pool": cells.size() * seats,
 			"cell_m": tile_size,
 		})
-	if far_radius > 0.0:
-		var far_cells: Array = []
-		var fspan: int = ceili((far_radius + FAR_CELL_M) / FAR_CELL_M) + 1
-		for dz in range(-fspan, fspan + 1):
-			for dx in range(-fspan, fspan + 1):
-				var gap: float = Vector2(
-					float(maxi(absi(dx) - 1, 0)),
-					float(maxi(absi(dz) - 1, 0))).length() * FAR_CELL_M
-				if gap <= FAR_GAP_MIN or gap > far_radius:
-					continue
-				if sqrt(float(dx * dx + dz * dz)) * FAR_CELL_M > far_radius + FAR_CELL_M:
-					continue
-				far_cells.append(Vector2i(dx, dz))
-		var fset: Dictionary = {}
-		for o: Vector2i in far_cells:
-			fset[o] = true
-		out.append({
-			"tier": FAR_INDEX,
-			"cells": far_cells,
-			"cellset": fset,
-			"stride": 1,
-			"seats": FAR_SEATS,
-			"pool": far_cells.size() * FAR_SEATS,
-			"cell_m": FAR_CELL_M,
-		})
 	return out
 
 
 func _gpu_init() -> void:
 	var shader: Shader = load(SHADER_PATH) as Shader
-	var normal_tex: ImageTexture = _make_normal_map()
 	_gpu_perm_tex = _gpu_make_perm_tex()
 	var defs: Array = _build_ring_defs()
 	_gpu_rings.clear()
@@ -1005,22 +910,12 @@ func _gpu_init() -> void:
 		var seats: int = int(d["seats"])
 		var pool: int = int(d["pool"])
 		var cell_m: float = float(d.get("cell_m", tile_size))
-		var is_far: bool = t == FAR_INDEX
-		if not is_far:
-			for o: Vector2i in cells:
-				max_r = maxi(max_r, maxi(absi(o.x), absi(o.y)))
+		for o: Vector2i in cells:
+			max_r = maxi(max_r, maxi(absi(o.x), absi(o.y)))
 		var mat := ShaderMaterial.new()
 		mat.shader = shader
 		mat.set_shader_parameter("lod_tier", t)
-		mat.set_shader_parameter("near_dist", lod_near)
-		mat.set_shader_parameter("mid_dist", lod_mid)
 		mat.set_shader_parameter("far_dist", lod_far)
-		mat.set_shader_parameter("field_radius", radius)
-		# 与 tier3 淡出区（lod_far→radius）正好交叉：同像素 bayer 反相，衔接不露缝。
-		mat.set_shader_parameter("far_band_in", lod_far)
-		mat.set_shader_parameter("far_band_in_full", radius)
-		mat.set_shader_parameter("far_band_out_start", maxf(far_radius - 48.0, 0.0))
-		mat.set_shader_parameter("far_band_out", maxf(far_radius, radius))
 		mat.set_shader_parameter("field_origin", terrain_rect.position)
 		mat.set_shader_parameter("wind_direction", wind_direction)
 		mat.set_shader_parameter("wind_strength", wind_strength)
@@ -1029,9 +924,7 @@ func _gpu_init() -> void:
 		mat.set_shader_parameter("jitter_speed", jitter_speed)
 		mat.set_shader_parameter("wind_enabled", 1.0 if wind_enabled else 0.0)
 		mat.set_shader_parameter("sun_dir", sun_dir.normalized())
-		mat.set_shader_parameter("patch_normal_tex", normal_tex)
 		# P10：顶点着色器按 INSTANCE_ID 解析环带格 + 格内序号，完全不走实例矩阵。
-		# P2：gpu_tile 按档给（近景 8m 格 / 远带 24m 粗格），其余公式同一套。
 		mat.set_shader_parameter("gpu_mode", 1.0)
 		mat.set_shader_parameter("gpu_seed", seed)
 		mat.set_shader_parameter("gpu_tile", cell_m)
@@ -1057,7 +950,7 @@ func _gpu_init() -> void:
 		mm.buffer = buf
 		mm.visible_instance_count = pool
 		var mi := MultiMeshInstance3D.new()
-		mi.name = ["Tier0_GPU", "Tier1_GPU", "Tier2_GPU", "Tier3_FarNormalPatch", "FarPatchBand_GPU"][t]
+		mi.name = ["L0_SingleBlade", "L1_ClumpCard", "L2_TuftPatch"][t]
 		mi.multimesh = mm
 		mi.material_override = mat
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -1107,34 +1000,12 @@ func _gpu_tier_counts() -> Array:
 	return out
 
 
-## 全部环带（四档 + 300m 远景大贴片带）株数。
+## 三条几何环带株数。
 func _gpu_ring_counts() -> Array:
 	var out: Array = []
 	for ring: Dictionary in _gpu_rings:
 		out.append(int(ring["instances"]))
 	return out
-
-
-## 远景带：粗格 24m（3×8m 格）。
-func _far_step() -> int:
-	return maxi(int(roundi(FAR_CELL_M / tile_size)), 1)
-
-
-## 相机所在的 8m 格 -> 所在远景粗格索引。
-func _far_cell_of_cam(c: Vector2i) -> Vector2i:
-	var st: int = _far_step()
-	return Vector2i(floori(float(c.x) / float(st)), floori(float(c.y) / float(st)))
-
-
-## 远景粗格 (fg) 的中心 8m 格 -> 该粗格密度缓存键。
-func _far_density_key(fg: Vector2i) -> Vector2i:
-	var st: int = _far_step()
-	return fg * st + Vector2i(st / 2, st / 2)
-
-
-## 8m 格配额 n0(0..1600) -> 远景粗格大贴片配额（0..FAR_SEATS）。
-func _far_n0_from_n8(n8: int) -> int:
-	return clampi(roundi(float(n8) * float(FAR_SEATS) / float(MAX_PER_CELL)), 0, FAR_SEATS)
 
 
 func _gpu_tier_pools() -> Array:
@@ -1191,39 +1062,10 @@ func _dens_refresh(c: Vector2i) -> void:
 	for dz in range(-r, r + 1):
 		for dx in range(-r, r + 1):
 			_dens_needed[c + Vector2i(dx, dz)] = true
-	# P2：300m 远带按粗格中心 8m 格预取（多留一圈粗格余量，跨粗格时新格已算好）。
-	if far_radius > 0.0:
-		var st: int = _far_step()
-		var fc: Vector2i = _far_cell_of_cam(c)
-		var span: int = ceili((far_radius + FAR_CELL_M * 2.01) / FAR_CELL_M) + 1
-		for dz in range(-span, span + 1):
-			for dx in range(-span, span + 1):
-				var gap: float = Vector2(
-					float(maxi(absi(dx) - 1, 0)),
-					float(maxi(absi(dz) - 1, 0))).length() * FAR_CELL_M
-				if gap <= FAR_GAP_MIN - FAR_CELL_M or gap > far_radius + FAR_CELL_M:
-					continue
-				if sqrt(float(dx * dx + dz * dz)) * FAR_CELL_M > far_radius + FAR_CELL_M * 2.0:
-					continue
-				_dens_needed[_far_density_key(fc + Vector2i(dx, dz))] = true
-	# 只保留相机邻域 / 远带邻域附近的缓存，字典大小保持固定量级（约 1.5k 格）。
+	# 只保留相机邻域附近（含多留 3 圈余量）的缓存，字典大小固定量级（约 0.8k 格）。
 	var keep_r: int = r + 3
-	var st: int = _far_step()
-	var half_st: int = st / 2
-	var fc_now: Vector2i = _far_cell_of_cam(c)
 	for k: Vector2i in _dens_cache.keys():
-		var keep: bool = absi(k.x - c.x) <= keep_r and absi(k.y - c.y) <= keep_r
-		if not keep and far_radius > 0.0 and posmod(k.x - half_st, st) == 0 \
-				and posmod(k.y - half_st, st) == 0:
-			var fg := Vector2i(floori(float(k.x - half_st) / float(st)),
-					floori(float(k.y - half_st) / float(st)))
-			var rel: Vector2i = fg - fc_now
-			var gapk: float = Vector2(
-				float(maxi(absi(rel.x) - 1, 0)),
-				float(maxi(absi(rel.y) - 1, 0))).length() * FAR_CELL_M
-			if gapk > FAR_GAP_MIN - FAR_CELL_M * 2.0 and gapk <= far_radius + FAR_CELL_M * 2.0:
-				keep = true
-		if not keep:
+		if absi(k.x - c.x) > keep_r or absi(k.y - c.y) > keep_r:
 			_dens_cache.erase(k)
 
 
@@ -1306,12 +1148,10 @@ func _gpu_step(c: Vector2i, _focus: Vector3) -> void:
 		_gpu_cam_cell = c
 		_dens_refresh(c)
 		_build_cells.clear()
-		var fc: Vector2i = _far_cell_of_cam(c)
 		for t in range(_gpu_rings.size()):
 			var ring: Dictionary = _gpu_rings[t]
-			var cam_key: Vector2i = fc if t == FAR_INDEX else c
 			for o: Vector2i in (ring["cells"] as Array):
-				_build_cells.append(_far_density_key(cam_key + o) if t == FAR_INDEX else cam_key + o)
+				_build_cells.append(c + o)
 			ring["dirty"] = true
 	var finished: bool = _dens_poll(wseed)
 	if cam_changed or finished:
@@ -1324,14 +1164,11 @@ func _gpu_step(c: Vector2i, _focus: Vector3) -> void:
 
 
 ## 重建某档环带配额表（N×1 RGBAF：r=dx, g=dz, b=n0, a=1）并推给该档材质。
-## 近景 n0=0..1600；远带 n0=0..FAR_SEATS（由粗格中心 8m 格密度换算）。
 ## 还没算到的格用本档已知格均值过渡（极端全未知时按满额显示，很快被精确值替换）。
 func _gpu_build_ring(t: int, c: Vector2i) -> void:
 	var ring: Dictionary = _gpu_rings[t]
 	var cells: Array = ring["cells"]
 	var stride: int = int(ring["stride"])
-	var is_far: bool = t == FAR_INDEX
-	var cam_key: Vector2i = _far_cell_of_cam(c) if is_far else c
 	var arr := PackedFloat32Array()
 	arr.resize(cells.size() * 4)
 	var n0s := PackedInt32Array()
@@ -1341,17 +1178,16 @@ func _gpu_build_ring(t: int, c: Vector2i) -> void:
 	var missing: int = 0
 	for i in range(cells.size()):
 		var o: Vector2i = cells[i]
-		var key: Vector2i = _far_density_key(cam_key + o) if is_far else (c + o)
+		var key: Vector2i = c + o
 		if _dens_cache.has(key):
 			var n8: int = int(_dens_cache[key])
-			var v: int = _far_n0_from_n8(n8) if is_far else n8
-			n0s[i] = v
-			sum_known += v
+			n0s[i] = n8
+			sum_known += n8
 			cnt_known += 1
 		else:
 			n0s[i] = -1
 			missing += 1
-	var fill: int = FAR_SEATS if is_far else MAX_PER_CELL
+	var fill: int = MAX_PER_CELL
 	if cnt_known > 0:
 		fill = roundi(float(sum_known) / float(cnt_known))
 	var inst_sum: int = 0
@@ -1375,10 +1211,10 @@ func _gpu_build_ring(t: int, c: Vector2i) -> void:
 		mat.set_shader_parameter("gpu_ring_tex", tex)
 	else:
 		tex.update(img)
-	mat.set_shader_parameter("gpu_cam_cell", Vector2(float(cam_key.x), float(cam_key.y)))
+	mat.set_shader_parameter("gpu_cam_cell", Vector2(float(c.x), float(c.y)))
 	ring["data"] = arr
 	ring["origin"] = c
-	ring["cam_key"] = cam_key
+	ring["cam_key"] = c
 	ring["instances"] = inst_sum
 	ring["missing"] = missing
 	ring["dirty"] = false
@@ -1662,8 +1498,9 @@ func set_active(active: bool) -> void:
 
 
 ## 某一格当前是否已由 GPU 常驻环带按目标档位就绪：
-## 1) 高度网格纹理已传且覆盖该格；2) 该格属于近景四档环带之一（或 300m 远带的粗格）
-##    且环带配额表已对齐相机格；3) 该格的精确密度配额已后台算好（均值过渡不算就绪）。
+## 1) 高度网格纹理已传且覆盖该格；2) 该格属于 L0/L1/L2 环带之一且配额表已对齐相机格；
+## 3) 该格的精确密度配额已后台算好（均值过渡不算就绪）。
+## 100m 之外由地形草地层（L3/L4）负责，不归草几何环带管。
 func ready_ratio(cell: Vector2i) -> float:
 	if not _gpu_ready or _gpu_cam_cell.x == 99999:
 		return -1.0
@@ -1671,27 +1508,15 @@ func ready_ratio(cell: Vector2i) -> float:
 		return -1.0
 	var rel: Vector2i = cell - _gpu_cam_cell
 	var tier: int = _tier_for_rel(rel.x, rel.y)
-	if tier >= 0:
-		var ring: Dictionary = _gpu_rings[tier]
-		# 近景环带按圆角裁剪，tier>=0 但不在环带格集合里的边角格不归近景管 → 落到下面远带判定。
-		if (ring["cellset"] as Dictionary).has(rel):
-			if (ring["origin"] as Vector2i) != _gpu_cam_cell:
-				return -1.0
-			if not _dens_cache.has(cell):
-				return -1.0
-			return 1.0
-	# P2：近景四档之外 → 看是否落在 300m 远景大贴片带的粗格内。
-	if far_radius <= 0.0 or _gpu_rings.size() <= FAR_INDEX:
+	if tier < 0:
 		return -1.0
-	var st: int = _far_step()
-	var fg := Vector2i(floori(float(cell.x) / float(st)), floori(float(cell.y) / float(st)))
-	var fc: Vector2i = _far_cell_of_cam(_gpu_cam_cell)
-	var far_ring: Dictionary = _gpu_rings[FAR_INDEX]
-	if not (far_ring["cellset"] as Dictionary).has(fg - fc):
+	var ring: Dictionary = _gpu_rings[tier]
+	# 按圆角裁剪，tier>=0 但不在环带格集合里的边角格不归草几何管 → -1。
+	if not (ring["cellset"] as Dictionary).has(rel):
 		return -1.0
-	if (far_ring["origin"] as Vector2i) != _gpu_cam_cell:
+	if (ring["origin"] as Vector2i) != _gpu_cam_cell:
 		return -1.0
-	if not _dens_cache.has(_far_density_key(fg)):
+	if not _dens_cache.has(cell):
 		return -1.0
 	return 1.0
 
@@ -1708,16 +1533,10 @@ func stats() -> Dictionary:
 	var total: int = 0
 	for v: int in all_counts:
 		total += v
-	var far_active: bool = _gpu_rings.size() > FAR_INDEX
-	var far_n: int = int(all_counts[FAR_INDEX]) if far_active else 0
-	var far_pool: int = int(_gpu_rings[FAR_INDEX]["pool"]) if far_active else 0
-	var far_cells: int = ((_gpu_rings[FAR_INDEX]["cells"] as Array).size()) if far_active else 0
-	var far_missing: int = int(_gpu_rings[FAR_INDEX]["missing"]) if far_active else 0
-	var far_origin: Vector2i = _gpu_rings[FAR_INDEX]["origin"] if far_active else Vector2i(99999, 99999)
 	return {
 		"total": total,
 		"near_instances": int(counts[0]),
-		# GPU 常驻：tiers/packed 保持近景四档口径（远带单列 far_*）。
+		# GPU 常驻三档：L0 单株 / L1 草簇卡 / L2 低模 patch。
 		"tiers": counts.duplicate(),
 		"packed": counts.duplicate(),
 		"busy": _busy or _gpu_ring_missing > 0,
@@ -1751,7 +1570,7 @@ func stats() -> Dictionary:
 		"hg_fallback": _hg_fallback,
 		"height_coupling": height_coupling,
 		"tier_cap": _gpu_tier_pools(),
-		"dirty": [0, 0, 0, 0],
+		"dirty": [0, 0, 0],
 		"flush_ms": 0.0,
 		"near_cells": int(((_gpu_rings[0] as Dictionary)["cells"] as Array).size()) if not _gpu_rings.is_empty() else 0,
 		"near_slots_cells": 0,
@@ -1775,15 +1594,6 @@ func stats() -> Dictionary:
 		"gpu_dense_cached": _dens_cache.size(),
 		"gpu_dense_needed": _dens_needed.size(),
 		"gpu_dense_pending": _dens_pending_count(),
-		# P2：300m 远景大贴片带
-		"far_enabled": far_radius > 0.0,
-		"far_radius": far_radius,
-		"far_cell_m": FAR_CELL_M,
-		"far_instances": far_n,
-		"far_pool": far_pool,
-		"far_cells": far_cells,
-		"far_missing": far_missing,
-		"far_origin": far_origin,
 	}
 
 

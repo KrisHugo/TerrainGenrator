@@ -1,11 +1,11 @@
 extends SceneTree
-## P10（P2）草地冷启动到全环就绪的分阶段墙钟（只读）。
+## P10（S2）草地冷启动到全环就绪的分阶段墙钟（只读）。
 ## 输出时间线：scatter 节点出现 → 地形高度环就绪（两环快照可用）→ 高度网格纹理上传(gpu_ready)
-## → 密度预取完成 → 五条环带（近景 609 格 + 300m 远带 528 粗格）全部 ready_ratio=1.0，
+## → 密度预取完成 → 三条环带（L0/L1/L2 共 577 格，半径 100m）全部 ready_ratio=1.0，
 ## 以及首轮网格重建耗时 / hg_fallback。
 ## 用法：Godot --path . --resolution 1280x720 --script res://tools/diag_grass_latency.gd
 
-const OUT := "E:/GodotProjects/TerrainGenrator/baseline/grass_latency_p2.txt"
+const OUT := "E:/GodotProjects/TerrainGenrator/baseline/grass_latency_s2.txt"
 const SPAWN := Vector3(-94000.0, 0.0, 170800.0)
 
 var _main: Node
@@ -44,17 +44,10 @@ func _rings_ready() -> bool:
 func _all_ready(cam: Vector2i) -> int:
 	var bad: int = 0
 	var rings: Array = _scatter.get("_gpu_rings")
-	for t in range(mini(4, rings.size())):
+	for t in range(rings.size()):
 		var ring: Dictionary = rings[t]
 		for o: Vector2i in (ring["cells"] as Array):
 			if float(_scatter.call("ready_ratio", cam + o)) < 0.999:
-				bad += 1
-	if rings.size() > 4:
-		var far_ring: Dictionary = rings[4]
-		var fc: Vector2i = _scatter.call("_far_cell_of_cam", cam)
-		for o: Vector2i in (far_ring["cells"] as Array):
-			var center: Vector2i = _scatter.call("_far_density_key", fc + o)
-			if float(_scatter.call("ready_ratio", center)) < 0.999:
 				bad += 1
 	return bad
 
@@ -112,10 +105,10 @@ func _ms(t: int) -> String:
 func _finish() -> void:
 	_done = true
 	var st: Dictionary = _scatter.stats()
-	var line: String = "GRASS_LATENCY node=%sms heights_ready=%sms grid_upload=%sms dense_prefetch=%sms ring_built=%sms all_1137_ready=%sms grid_first_ms=%d grid_n=%d grid_cpu_ms=%d hg_fallback=%d total=%d far=%d" % [
+	var line: String = "GRASS_LATENCY node=%sms heights_ready=%sms grid_upload=%sms dense_prefetch=%sms ring_built=%sms all_577_ready=%sms grid_first_ms=%d grid_n=%d grid_cpu_ms=%d hg_fallback=%d total=%d tiers=%s" % [
 		_ms(_t_node), _ms(_t_heights), _ms(_t_grid), _ms(_t_dense), _ms(_t_ring), _ms(_t_ready),
 		_grid_ms, int(st.get("grid_n", 0)), int(st.get("grid_cpu_ms", 0)),
-		int(st.get("hg_fallback", -1)), int(st.get("total", 0)), int(st.get("far_instances", 0))]
+		int(st.get("hg_fallback", -1)), int(st.get("total", 0)), str(st.get("tiers", []))]
 	print(line)
 	var fp: FileAccess = FileAccess.open(OUT, FileAccess.WRITE)
 	if fp != null:

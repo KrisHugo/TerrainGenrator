@@ -82,10 +82,11 @@ func _grass_world_map(_center: Vector2) -> Dictionary:
 	var out: Dictionary = {}
 	var sc = _scatter
 	var rings: Array = sc.get("_gpu_rings")
-	if rings.size() < 4:
+	var n_tiers: int = int(sc.get("TIER_COUNT"))
+	if rings.size() < n_tiers:
 		return out
 	var cam_cell: Vector2i = sc.get("_gpu_cam_cell")
-	for t in range(4):
+	for t in range(n_tiers):
 		var ring: Dictionary = rings[t]
 		var tex: ImageTexture = ring["tex"]
 		if tex == null:

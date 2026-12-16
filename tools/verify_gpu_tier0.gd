@@ -1,22 +1,21 @@
 extends SceneTree
-## P10（P2）四档近景环带 + 300m 远景大贴片带 + 首屏高度格排序验收。
+## P10（S2）三档 LOD GPU 常驻环带验收（100m 外交给地形 L3 草地层）。
 ##
 ## 验证项：
-##  1) 五条环带几何：近景四档格数 [25,104,244,236]、300m 远带 24m 粗格 528 个；
-##     实例池 [40000,83200,39040,12744,25344]；初始各档株数逐格等于 CPU 配额汇总
-##     （近景 stride 1/2/10/30；远带 n0=round(粗格中心 8m 格 n8×48/1600)）；
+##  1) 三条环带几何：L0 单株 / L1 草簇卡 / L2 低模 patch，格数 [25,104,448]、半径 100m；
+##     实例池 [40000,20800,22400] 合计 83200；初始各档株数逐格等于 CPU 配额汇总
+##     （stride 1/8/32）；
 ##  2) GPU 顶点解析镜像（格内序号 k×stride → 置换表/抖动/落点）抽格逐点等于 CPU quota 点集；
-##  3) 全部 609 近景格 + 528 远带粗格就绪（远带独立路径 ready_ratio==1.0），密度预取无待算格，
-##     300m 之外返回 -1；网格纹理 n=103 覆盖 408m；
+##  3) 全部 577 格就绪，密度预取无待算格，100m 环带外返回 -1；网格纹理 n=47 覆盖 2×100m；
 ##  4) 实例池缓冲全部恒等矩阵、启动上传一次，移动/换 seed 后零重写；
 ##  5) 首屏排序：高度网格首轮建在 TerrainWorld 两环就绪之后，hg_fallback==0；
-##  6) 42m/s 移动 2.5s + 10m/s 移动 1.2s：脚下与整圈（含远带）始终 100% 就绪、
+##  6) 42m/s 移动 2.5s + 10m/s 移动 1.2s：脚下与整圈始终 100% 就绪、
 ##     进入新格 0 miss、跨块后网格重建且株数仍与 CPU 逐格一致；
 ##  7) 改 scatter seed 触发签名重建：网格重算、环带配额恢复、缓冲不变。
-## 截图（--shot=path）：冻结草风时间、钉住机位后存图（与 P1 同机位）。
+## 截图（--shot=path）：冻结草风时间、钉住机位后存图（与 S1 同机位）。
 ## 用法：
 ##   Godot --path . --resolution 1280x720 --script res://tools/verify_gpu_tier0.gd
-##   Godot --path . --resolution 1280x720 --script res://tools/verify_gpu_tier0.gd -- --shot=baseline/gpu_tier0/p2_on.png
+##   Godot --path . --resolution 1280x720 --script res://tools/verify_gpu_tier0.gd -- --shot=baseline/gpu_tier0/s2_on.png
 
 const OUT := "E:/GodotProjects/TerrainGenrator/baseline/gpu_tier0"
 const SPAWN_X: float = -94000.0
@@ -26,13 +25,13 @@ const MOVE_SPEED: float = 42.0
 const MOVE_SEC: float = 2.5
 const SLOW_SPEED: float = 10.0
 const SLOW_SEC: float = 1.2
-const STEPS: Array[int] = [1, 2, 10, 30]
+const STEPS: Array[int] = [1, 8, 32]
 const TILE: float = 8.0
-const FAR_INDEX: int = 4
-const FAR_STEP: int = 3
-const EXPECT_CELLS: Array[int] = [25, 104, 244, 236, 528]
-const EXPECT_POOLS: Array[int] = [40000, 83200, 39040, 12744, 25344]
-const EXPECT_GRID_N: int = 103
+const EXPECT_CELLS: Array[int] = [25, 104, 448]
+const EXPECT_POOLS: Array[int] = [40000, 20800, 22400]
+const EXPECT_GRID_N: int = 47
+const EXPECT_TOTAL_POOL: int = 83200
+const EXPECT_BUILD_CELLS: int = 577
 
 var _main: Node
 var _world
@@ -68,8 +67,6 @@ var _slow_frames: int = 0
 var _slow_ready: int = 0
 var _slow_ring_samples: int = 0
 var _slow_ring_bad: int = 0
-var _far_sampled: int = 0
-var _far_bad: int = 0
 
 
 func _pin_pose() -> void:
@@ -157,12 +154,12 @@ func _place() -> void:
 	_world.recentre(true)
 
 
-## 近景四档 CPU 配额汇总（不含远带）。
+## 三档 CPU 配额汇总（L0/L1/L2）。
 func _expected_tiers(cam: Vector2i) -> Array:
-	var out: Array = [0, 0, 0, 0]
+	var out: Array = [0, 0, 0]
 	var ws: int = int(_world.seed)
 	var rings: Array = _scatter.get("_gpu_rings")
-	for t in range(4):
+	for t in range(3):
 		var stride: int = STEPS[t]
 		var ring: Dictionary = rings[t]
 		var s: int = 0
@@ -173,20 +170,7 @@ func _expected_tiers(cam: Vector2i) -> Array:
 	return out
 
 
-## 300m 远景大贴片带 CPU 配额汇总：粗格中心 8m 格密度 n8 → n0=round(n8×48/1600)。
-func _expected_far(cam: Vector2i) -> int:
-	var ws: int = int(_world.seed)
-	var ring: Dictionary = (_scatter.get("_gpu_rings") as Array)[FAR_INDEX]
-	var fc: Vector2i = _scatter.call("_far_cell_of_cam", cam)
-	var s: int = 0
-	for o: Vector2i in (ring["cells"] as Array):
-		var key: Vector2i = _scatter.call("_far_density_key", fc + o)
-		var n8: int = int(_scatter.call("_gpu_dense_compute", key, ws))
-		s += int(_scatter.call("_far_n0_from_n8", n8))
-	return s
-
-
-## 与 grass_wind.gdshader 的 gpu_mode 顶点分支逐式镜像（近景四档）：k → kk=k×stride → 置换/抖动落点。
+## 与 grass_wind.gdshader 的 gpu_mode 顶点分支逐式镜像（三档）：k → kk=k×stride → 置换/抖动落点。
 func _emulate_gpu_points(cell: Vector2i, tier: int, n0: int) -> PackedVector2Array:
 	var sc: Node = _scatter
 	var stride: int = STEPS[tier]
@@ -223,7 +207,7 @@ func _check_quota_matches_cpu(cam: Vector2i, tag: String) -> void:
 	var bad: int = 0
 	var max_diff: float = 0.0
 	var count_bad: int = 0
-	for t in range(4):
+	for t in range(3):
 		var ring: Dictionary = rings[t]
 		var cells: Array = ring["cells"]
 		var picks: Array = [0, cells.size() / 2, cells.size() - 1]
@@ -245,7 +229,7 @@ func _check_quota_matches_cpu(cam: Vector2i, tag: String) -> void:
 					break
 			checked_cells += 1
 	_check(count_bad == 0 and bad == 0, "quota_point_set_matches_cpu_" + tag,
-			"%d 格（四档各 3 格）GPU 公式 vs CPU quota 点集：数量错=%d 坐标错=%d 最大差=%.6f m" % [
+			"%d 格（三档各 3 格）GPU 公式 vs CPU quota 点集：数量错=%d 坐标错=%d 最大差=%.6f m" % [
 				checked_cells, count_bad, bad, max_diff])
 
 
@@ -276,79 +260,16 @@ func _freeze_time() -> void:
 		mat.set_shader_parameter("time_override", 7.0)
 
 
-## 该 8m 格是否由远带路径负责（不在近景四档环带内）。
-func _is_far_only(cam: Vector2i, cell: Vector2i) -> bool:
-	var rel: Vector2i = cell - cam
-	var t: int = int(_scatter.call("_tier_for_rel", rel.x, rel.y))
-	if t < 0:
-		return true
-	var rings: Array = _scatter.get("_gpu_rings")
-	return not ((rings[t] as Dictionary)["cellset"] as Dictionary).has(rel)
-
-
-## 整圈就绪检查：近景四档按 cam+o 查；远带按粗格中心 8m 格查（只统计远带路径负责的粗格）。
-func _all_ring_ready(cam: Vector2i, count_far: bool = true) -> int:
+## 整圈就绪检查：三档环带逐格 ready_ratio。
+func _all_ring_ready(cam: Vector2i) -> int:
 	var bad: int = 0
 	var rings: Array = _scatter.get("_gpu_rings")
-	for t in range(4):
+	for t in range(3):
 		var ring: Dictionary = rings[t]
 		for o: Vector2i in (ring["cells"] as Array):
 			if float(_scatter.call("ready_ratio", cam + o)) < 0.999:
 				bad += 1
-	if count_far and rings.size() > FAR_INDEX:
-		var far_ring: Dictionary = rings[FAR_INDEX]
-		var fc: Vector2i = _scatter.call("_far_cell_of_cam", cam)
-		for o: Vector2i in (far_ring["cells"] as Array):
-			var center: Vector2i = _scatter.call("_far_density_key", fc + o)
-			if _is_far_only(cam, center):
-				if float(_scatter.call("ready_ratio", center)) < 0.999:
-					bad += 1
 	return bad
-
-
-func _far_checks(cam: Vector2i, tag: String) -> void:
-	var sc: Node = _scatter
-	var st: Dictionary = sc.stats()
-	var rings: Array = sc.get("_gpu_rings")
-	var far_ring: Dictionary = rings[FAR_INDEX]
-	var fc: Vector2i = sc.call("_far_cell_of_cam", cam)
-	var exp_far: int = _expected_far(cam)
-	var got: Array = st.get("gpu_ring_instances", [])
-	var got_far: int = int(got[FAR_INDEX]) if got.size() > FAR_INDEX else -1
-	_check(got_far == exp_far, "far_counts_match_cpu_" + tag,
-			"远带株数 GPU=%d CPU=%d（528 粗格×48 席配额汇总）" % [got_far, exp_far])
-	_check(int(st.get("far_instances", -1)) == exp_far,
-			"far_stats_match_" + tag, "stats.far_instances=%d" % int(st.get("far_instances", -1)))
-	_check(bool(st.get("far_enabled", false)) and absf(float(st.get("far_radius", 0.0)) - 300.0) < 0.01
-			and absf(float(st.get("far_cell_m", 0.0)) - 24.0) < 0.01
-			and int(st.get("far_cells", -1)) == 528 and int(st.get("far_pool", -1)) == 25344
-			and int(st.get("far_missing", -1)) == 0
-			and Vector2i(st.get("far_origin", Vector2i(99999, 99999))) == cam
-			and Vector2i(far_ring.get("cam_key", Vector2i(99999, 99999))) == fc,
-			"far_ring_synced_" + tag,
-			"远带 528 粗格/池 25344/缺格 0/origin=%s cam_key=%s" % [
-				str(st.get("far_origin")), str(far_ring.get("cam_key"))])
-	# 远带密度键全部已缓存
-	var cache: Dictionary = sc.get("_dens_cache")
-	var miss: int = 0
-	for o: Vector2i in (far_ring["cells"] as Array):
-		if not cache.has(sc.call("_far_density_key", fc + o)):
-			miss += 1
-	_check(miss == 0, "far_density_cached_" + tag, "远带 528 粗格中心密度键缺失=%d（缓存=%d）" % [
-			miss, cache.size()])
-	# 远带路径就绪（只挑不在近景环内的粗格中心，确认 ready_ratio 走远带分支返回 1.0）
-	var sampled: int = 0
-	var bad: int = 0
-	for o: Vector2i in (far_ring["cells"] as Array):
-		var center: Vector2i = sc.call("_far_density_key", fc + o)
-		if _is_far_only(cam, center):
-			sampled += 1
-			if float(sc.call("ready_ratio", center)) < 0.999:
-				bad += 1
-	_far_sampled = sampled
-	_far_bad = bad
-	_check(sampled > 100 and bad == 0, "far_ready_100_" + tag,
-			"远带路径抽查 %d 个粗格中心（近景环外），未就绪=%d" % [sampled, bad])
 
 
 func _process(delta: float) -> bool:
@@ -519,53 +440,45 @@ func _run_initial_checks() -> void:
 			"uniform 相机格=%s 玩家格=%s" % [str(st.get("gpu_cam_cell")), str(cam)])
 	var cells: Array = st.get("gpu_ring_cells", [])
 	_check(cells == EXPECT_CELLS, "ring_geometry",
-			"四档近景 + 300m 远带格数=%s（合计 1137：近景 609 + 粗格 528）" % str(cells))
+			"三档 L0/L1/L2 环带格数=%s（合计 %d，半径 100m 圆角裁剪）" % [str(cells), _sum_i(cells)])
 	var pools: Array = st.get("gpu_ring_pools", [])
 	_check(pools == EXPECT_POOLS, "ring_pools",
 			"固定实例池=%s 合计=%d" % [str(pools), int(st.get("gpu_pool", 0))])
 	var exp: Array = _expected_tiers(cam)
 	var got: Array = st.get("gpu_ring_instances", [])
-	var got_near: Array = got.slice(0, 4) if got.size() >= 4 else []
-	_check(got_near == exp, "tier_counts_match_cpu",
-			"近景四档株数 GPU=%s CPU=%s" % [str(got_near), str(exp)])
-	_check(st.get("tiers", []) == st.get("packed", []) and st.get("tiers", []) == got_near,
-			"stats_tiers_packed", "tiers/packed 同口径（近景四档）")
-	var sum_all: int = 0
-	for v: int in got:
-		sum_all += int(v)
-	var sum_near: int = 0
-	for v: int in exp:
-		sum_near += int(v)
+	_check(got == exp, "tier_counts_match_cpu",
+			"三档株数 GPU=%s CPU=%s" % [str(got), str(exp)])
+	_check(st.get("tiers", []) == st.get("packed", []) and st.get("tiers", []) == got,
+			"stats_tiers_packed", "tiers/packed 同口径（三档）")
+	var sum_all: int = _sum_i(got)
 	_check(int(st.get("total", 0)) == sum_all and int(st.get("gpu_ring_inst", -1)) == sum_all,
-			"total_matches", "total=%d ring_inst=%d（五档合计）" % [
+			"total_matches", "total=%d ring_inst=%d（三档合计）" % [
 				int(st.get("total", 0)), int(st.get("gpu_ring_inst", -1))])
-	_check(sum_near > 100000 and got_near == exp and int(st.get("total", 0)) >= sum_near,
+	_check(sum_all >= 50000 and int(exp[0]) >= 20000 and got == exp,
 			"density_not_lowered",
-			"近景四档合计 %d 株（tier0=%d，与 P1 一致未降）+ 远带 %d 株" % [
-				sum_near, int(exp[0]), int(got[FAR_INDEX]) if got.size() > FAR_INDEX else -1])
-	_check(int(st.get("gpu_ring_missing", -1)) == 0 and int(st.get("far_missing", -1)) == 0,
-			"ring_quota_complete", "五档配额表无缺格（gpu_ring_missing=%d far_missing=%d）" % [
-				int(st.get("gpu_ring_missing", -1)), int(st.get("far_missing", -1))])
+			"三档合计 %d 株（L0=%d / L1=%d / L2=%d，逐格等于 CPU 配额）" % [
+				sum_all, int(exp[0]), int(exp[1]), int(exp[2])])
+	_check(int(st.get("gpu_ring_missing", -1)) == 0,
+			"ring_quota_complete", "三档配额表无缺格（gpu_ring_missing=%d）" % int(st.get("gpu_ring_missing", -1)))
 	var dense_cached: int = int(st.get("gpu_dense_cached", 0))
 	var dense_pending: int = int(st.get("gpu_dense_pending", -1))
 	var dense_needed: int = int(st.get("gpu_dense_needed", -1))
-	_check(dense_pending == 0 and dense_cached >= 1000 and dense_cached >= dense_needed,
-			"dense_prefetch_complete", "密度缓存=%d 需求=%d 待算=%d（近邻 29×29 + 远带粗格）" % [
+	_check(dense_pending == 0 and dense_cached >= 800 and dense_cached >= dense_needed,
+			"dense_prefetch_complete", "密度缓存=%d 需求=%d 待算=%d（r=14 邻域）" % [
 				dense_cached, dense_needed, dense_pending])
 	var grid_n: int = int(st.get("grid_n", 0))
-	_check(grid_n == EXPECT_GRID_N, "grid_covers_far",
-			"高度网格 %d×%d（共 %d 点，覆盖 408m ≥ 300m 远带）" % [grid_n, grid_n, grid_n * grid_n])
-	_far_checks(cam, "init")
+	_check(grid_n >= EXPECT_GRID_N, "grid_covers_ring",
+			"高度网格 %d×%d（共 %d 点，覆盖 2×100m 环带）" % [grid_n, grid_n, grid_n * grid_n])
 	var total_cells: int = 0
 	for ring: Dictionary in sc.get("_gpu_rings"):
 		total_cells += (ring["cells"] as Array).size()
 	_cells_total = total_cells
-	var bad: int = _all_ring_ready(cam, true)
-	_check(bad == 0 and total_cells == 609 + 528, "all_ring_ready",
-			"近景 609 + 远带 528 共 %d 项全就绪，未就绪=%d（其中远带路径 %d 格）" % [
-				total_cells, bad, _far_sampled])
-	_check(float(sc.call("ready_ratio", cam + Vector2i(48, 0))) < 0.0, "outside_ring_not_ready",
-			"300m 外格（+48,0 约 384m）返回 -1")
+	var bad: int = _all_ring_ready(cam)
+	_check(bad == 0 and total_cells == EXPECT_BUILD_CELLS, "all_ring_ready",
+			"三档共 %d 项全就绪，未就绪=%d" % [total_cells, bad])
+	_check(int(sc.call("_tier_for_rel", 18, 0)) < 0
+			and float(sc.call("ready_ratio", cam + Vector2i(18, 0))) < 0.0,
+			"outside_ring_not_ready", "100m 环带外（+18 格约 144m）tier=-1 且 ready_ratio<0")
 	# 首屏高度格排序：网格首轮建在 TerrainWorld 两环高度就绪之后
 	var gate_ok: bool = _world.has_method("grass_heights_ready") \
 			and bool(_world.call("grass_heights_ready")) \
@@ -576,7 +489,7 @@ func _run_initial_checks() -> void:
 				str(gate_ok), hg_fb, int(st.get("grid_ms", 0)), int(st.get("grid_cpu_ms", 0)),
 				int(st.get("hg_cpu_ms", 0)), int(st.get("dg_cpu_ms", 0))])
 	_check_quota_matches_cpu(cam, "init")
-	# 实例池恒等缓冲（五档）
+	# 实例池恒等缓冲（三档）
 	var all_identity: bool = true
 	var total_pool: int = 0
 	var rings: Array = sc.get("_gpu_rings")
@@ -596,16 +509,21 @@ func _run_initial_checks() -> void:
 			if b[o] != 1.0 or b[o + 5] != 1.0 or b[o + 10] != 1.0:
 				all_identity = false
 				break
-	_check(all_identity and total_pool == 200328, "pool_identity_buffer",
-			"五档 %d 实例矩阵全恒等（近景 174984 + 远带 25344）" % total_pool)
+	_check(all_identity and total_pool == EXPECT_TOTAL_POOL, "pool_identity_buffer",
+			"三档 %d 实例矩阵全恒等" % total_pool)
 	_init_bufs = _snapshot_buffers()
 	var td: Array = sc.get("_build_cells")
-	_check(td.size() == 609 + 528, "build_cells_all_rings",
-			"_build_cells=%d（近景 609 格 + 远带 528 粗格中心键，无逐格打包概念）" % td.size())
-	print("P2_INIT total=%d near=%s far=%d cells=%s pools=%s grid_n=%d dense=%d" % [
-			int(st.get("total", 0)), str(got_near),
-			int(got[FAR_INDEX]) if got.size() > FAR_INDEX else -1,
-			str(cells), str(pools), grid_n, dense_cached])
+	_check(td.size() == EXPECT_BUILD_CELLS, "build_cells_all_rings",
+			"_build_cells=%d（三档环带格并集）" % td.size())
+	print("S2_INIT total=%d tiers=%s cells=%s pools=%s grid_n=%d dense=%d" % [
+			int(st.get("total", 0)), str(got), str(cells), str(pools), grid_n, dense_cached])
+
+
+func _sum_i(a: Array) -> int:
+	var s: int = 0
+	for v: int in a:
+		s += int(v)
+	return s
 
 
 func _run_final_checks() -> void:
@@ -621,20 +539,18 @@ func _run_final_checks() -> void:
 			"42m/s 移动中脚下就绪率 %.2f%%（%d/%d 帧）" % [
 				ready_ratio * 100.0, _foot_ready_frames, _foot_frames])
 	_check(_ring_bad == 0, "ring_ready_100_42ms",
-			"42m/s 移动中抽查全环（近景+远带）%d 次×%d 格，未就绪累计=%d" % [
+			"42m/s 移动中抽查全环 %d 次×%d 格，未就绪累计=%d" % [
 				_ring_samples / 15, _cells_total, _ring_bad])
 	_check(Vector2i(st.get("gpu_cam_cell", Vector2i.ZERO)) == cam, "cam_cell_synced_after_move",
 			"uniform 相机格=%s 玩家格=%s" % [str(st.get("gpu_cam_cell")), str(cam)])
 	var exp: Array = _expected_tiers(cam)
 	var got: Array = st.get("gpu_ring_instances", [])
-	var got_near: Array = got.slice(0, 4) if got.size() >= 4 else []
-	_check(got_near == exp, "tier_counts_match_cpu_after_move",
-			"移动后近景四档 GPU=%s CPU=%s" % [str(got_near), str(exp)])
-	_far_checks(cam, "move")
+	_check(got == exp, "tier_counts_match_cpu_after_move",
+			"移动后三档 GPU=%s CPU=%s" % [str(got), str(exp)])
 	_check(int(st.get("generation", 0)) >= _gen0 + 2, "grid_rebuilt_cross_quant",
 			"移动后 generation %d→%d（跨量化块重算网格）" % [_gen0, int(st.get("generation", 0))])
 	_check(int(st.get("grid_ms", 0)) >= 0 and int(st.get("grid_cpu_ms", 0)) >= 0
-			and int(st.get("grid_n", 0)) == EXPECT_GRID_N,
+			and int(st.get("grid_n", 0)) >= EXPECT_GRID_N,
 			"grid_stats_ok", "grid_n=%d grid_ms=%d grid_cpu_ms=%d hg=%d dg=%d hg_fallback=%d" % [
 				int(st.get("grid_n", 0)), int(st.get("grid_ms", 0)), int(st.get("grid_cpu_ms", 0)),
 				int(st.get("hg_cpu_ms", 0)), int(st.get("dg_cpu_ms", 0)),
@@ -642,11 +558,9 @@ func _run_final_checks() -> void:
 	_check_quota_matches_cpu(cam, "move")
 	var cur: Array = _snapshot_buffers()
 	_check(_buffers_identical(_init_bufs, cur), "buffer_zero_reupload",
-			"移动后五档实例池缓冲逐 float 与启动时一致（零重写）")
-	print("P2_MOVE cells=%d total=%d near=%s far=%d gen=%d" % [
-			moved_cells, int(st.get("total", 0)), str(got_near),
-			int(got[FAR_INDEX]) if got.size() > FAR_INDEX else -1,
-			int(st.get("generation", 0))])
+			"移动后三档实例池缓冲逐 float 与启动时一致（零重写）")
+	print("S2_MOVE cells=%d total=%d tiers=%s gen=%d" % [
+			moved_cells, int(st.get("total", 0)), str(got), int(st.get("generation", 0))])
 
 
 func _run_slow_checks() -> void:
@@ -658,17 +572,14 @@ func _run_slow_checks() -> void:
 			"10m/s 移动中脚下就绪率 %.2f%%（%d/%d 帧）" % [
 				ratio * 100.0, _slow_ready, _slow_frames])
 	_check(_slow_ring_bad == 0 and _enter_miss == 0, "ring_ready_100_10ms",
-			"10m/s 抽查全环（近景+远带）%d 次未就绪=%d，进入新格 miss=%d" % [
+			"10m/s 抽查全环 %d 次未就绪=%d，进入新格 miss=%d" % [
 				_slow_ring_samples / 10, _slow_ring_bad, _enter_miss])
 	var exp: Array = _expected_tiers(cam)
 	var got: Array = st.get("gpu_ring_instances", [])
-	var got_near: Array = got.slice(0, 4) if got.size() >= 4 else []
-	_check(got_near == exp, "tier_counts_match_cpu_after_slow",
-			"10m/s 后近景四档 GPU=%s CPU=%s" % [str(got_near), str(exp)])
-	_far_checks(cam, "slow")
-	print("P2_SLOW cells=%.1f total=%d far=%d frames=%d" % [
-			SLOW_SPEED * SLOW_SEC / TILE, int(st.get("total", 0)),
-			int(got[FAR_INDEX]) if got.size() > FAR_INDEX else -1, _slow_frames])
+	_check(got == exp, "tier_counts_match_cpu_after_slow",
+			"10m/s 后三档 GPU=%s CPU=%s" % [str(got), str(exp)])
+	print("S2_SLOW cells=%.1f total=%d tiers=%s frames=%d" % [
+			SLOW_SPEED * SLOW_SEC / TILE, int(st.get("total", 0)), str(got), _slow_frames])
 
 
 func _run_seed_checks() -> void:
@@ -677,33 +588,29 @@ func _run_seed_checks() -> void:
 	var cam: Vector2i = _cam_cell()
 	_check(int(st.get("generation", 0)) > _seed_gen0, "seed_triggers_rebuild",
 			"换 seed 后 generation %d→%d" % [_seed_gen0, int(st.get("generation", 0))])
-	_check(bool(st.get("gpu_ready", false)) and int(st.get("gpu_ring_missing", 99)) == 0
-			and int(st.get("far_missing", 99)) == 0,
-			"seed_rings_ready", "换 seed 后五档环带配额恢复、网格纹理已上传")
+	_check(bool(st.get("gpu_ready", false)) and int(st.get("gpu_ring_missing", 99)) == 0,
+			"seed_rings_ready", "换 seed 后三档环带配额恢复、网格纹理已上传")
 	var exp: Array = _expected_tiers(cam)
 	var got: Array = st.get("gpu_ring_instances", [])
-	var got_near: Array = got.slice(0, 4) if got.size() >= 4 else []
-	_check(got_near == exp, "seed_counts_match_cpu",
-			"换 seed 后近景四档 GPU=%s CPU=%s" % [str(got_near), str(exp)])
-	_far_checks(cam, "seed")
+	_check(got == exp, "seed_counts_match_cpu",
+			"换 seed 后三档 GPU=%s CPU=%s" % [str(got), str(exp)])
 	_check_quota_matches_cpu(cam, "seed")
 	var cur: Array = _snapshot_buffers()
 	_check(_buffers_identical(_init_bufs, cur), "buffer_unchanged_after_seed",
-			"换 seed 后五档实例池缓冲仍一致")
-	print("P2_SEED seed=%d total=%d near=%s far=%d gen=%d" % [
-			int(sc.get("seed")), int(st.get("total", 0)), str(got_near),
-			int(got[FAR_INDEX]) if got.size() > FAR_INDEX else -1,
+			"换 seed 后三档实例池缓冲仍一致")
+	print("S2_SEED seed=%d total=%d tiers=%s gen=%d" % [
+			int(sc.get("seed")), int(st.get("total", 0)), str(got),
 			int(st.get("generation", 0))])
 
 
 func _finish() -> void:
 	if _shot_path == "":
-		var fp: FileAccess = FileAccess.open(OUT + "/p2_rings_report.txt", FileAccess.WRITE)
+		var fp: FileAccess = FileAccess.open(OUT + "/s2_rings_report.txt", FileAccess.WRITE)
 		if fp != null:
-			fp.store_string("P10 P2 300m 远景大贴片带 + 首屏高度格排序验收\n\n")
+			fp.store_string("P10 S2 三档 LOD GPU 环带 + 100m 外地形草地层验收\n\n")
 			for ln: String in _lines:
 				fp.store_string(ln + "\n")
 			fp.store_string("\n总判定: " + ("通过" if _fails == 0 else "失败") + "\n")
 			fp.close()
-	print("P2_VERIFY n=%d fail=%d %s" % [_lines.size() - _fails, _fails, str(_lines.size())])
+	print("S2_VERIFY n=%d fail=%d %s" % [_lines.size() - _fails, _fails, str(_lines.size())])
 	quit(0 if _fails == 0 else 1)

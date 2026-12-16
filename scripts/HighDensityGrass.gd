@@ -14,7 +14,7 @@ extends Node3D
 const GrassScatterScript := preload("res://scripts/GrassScatter.gd")
 
 @export var user_enabled: bool = true
-@export var radius_m: float = 104.0
+@export var radius_m: float = 100.0
 
 var world: TerrainWorld
 var scatter: Node3D
@@ -29,9 +29,9 @@ func setup(w: TerrainWorld) -> void:
 	# 运行时模式参数：高度/密度由 world 提供，不再读离线贴图。
 	scatter.set("radius", radius_m)
 	scatter.set("tile_size", 8.0)
-	scatter.set("lod_near", 15.0)
-	scatter.set("lod_mid", 40.0)
-	scatter.set("lod_far", 78.0)   # P9 tier3 远景法线贴片起点
+	scatter.set("lod_near", 15.0)  # L0 单株草 → L1 草簇卡
+	scatter.set("lod_mid", 40.0)   # L1 草簇卡 → L2 低模草丛 patch
+	scatter.set("lod_far", 100.0)  # L2 → 地形草地层（L3 100–300m，不再画草几何）
 	scatter.set("worker_count", 4) # P9 并行生成 worker 数
 	scatter.set("frustum_cull", true)
 	scatter.set("use_l1_blade", true)

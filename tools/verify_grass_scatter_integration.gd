@@ -66,14 +66,14 @@ func _process(delta: float) -> bool:
 	var uploaded: bool = int(tiers[0]) == int(packed[0]) \
 		and int(tiers[1]) == int(packed[1]) and int(tiers[2]) == int(packed[2])
 	var settled: bool = bool(gst.get("active", false)) and not bool(gst.get("busy", true)) \
-		and int(gst.get("total", 0)) > 100000 and uploaded
+		and int(gst.get("total", 0)) > 40000 and uploaded
 
 	if _step == 0:
 		if settled:
 			print("SETTLED total=", gst["total"], " tiers=", str(tiers))
 			_assert(true, "高密度草海在出生点自动启用")
-			_assert(int(gst["total"]) > 100000, "实例数 > 10 万（真草海量级）")
-			_assert(int(tiers[0]) > 0 and int(tiers[1]) > 0 and int(tiers[2]) > 0, "三层 LOD 均有实例")
+			_assert(int(gst["total"]) > 40000, "三档实例合计 > 4 万（S2 半径 100m 草海）")
+			_assert(int(tiers[0]) > 0 and int(tiers[1]) > 0 and int(tiers[2]) > 0, "三层 LOD 均有实例（L0 单株/L1 草簇/L2 patch）")
 			_assert(not bool(_world._grass_field_root.visible), "内置 P5 草层被抑制")
 			_shot("01_on_day")
 			_next_step()

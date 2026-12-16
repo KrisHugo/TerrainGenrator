@@ -60,7 +60,7 @@ func _process(delta: float) -> bool:
 	var packed: Array = gst.get("packed", [0, 0, 0])
 	var uploaded: bool = tiers == packed
 	if _step == 0:
-		if not uploaded or int(gst.get("total", 0)) < 100000:
+		if not uploaded or int(gst.get("total", 0)) < 40000:
 			return false
 		# 1) 树/石近中景分布：统计距中心 13~200m 的树石实例数。
 		# 装饰走工作线程构建 + 主线程预算上传，headless 下约 150 帧才可见；
@@ -140,7 +140,7 @@ func _process(delta: float) -> bool:
 				or not bool(g2.get("gpu_ready", false)) \
 				or int(g2.get("gpu_dense_pending", 99)) > 0) and _f - _step_f < 1500:
 			return false
-		_assert(int(g2.get("total", 0)) > 50000, "换 seed 后运行时草场仍生成")
+		_assert(int(g2.get("total", 0)) > 30000, "换 seed 后运行时草场仍生成")
 		_shot("05_new_seed")
 		_next()
 		return false
