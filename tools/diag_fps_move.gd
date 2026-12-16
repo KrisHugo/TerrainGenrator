@@ -3,12 +3,11 @@ extends SceneTree
 ##
 ## 要回答的问题：玩家动起来为什么掉帧，掉在「每帧都慢」还是「偶尔卡一大下」？
 ## 归因手段：同一段路跑几次，每次只关一个开关，对比帧时间。
-##   --near=0    关掉近景急件通道（near_fastlane=false）
 ##   --grass=0   把 GrassScatter 的 _process 整个关掉（只剩渲染）
 ##   --vsync=0   关垂直同步（默认关，避免 60 帧天花板遮住问题）
-##   --merge=0   重建收尾的合并不分帧（一次合完，对照用）
 ##   --prof=0    关掉分段计时（默认开：GrassScatter 里 profile_sections）
-##   --nearvis=0 只隐藏近景层的 MultiMesh 节点（逻辑照跑，区分「画」还是「算」的代价）
+##   --workers=N 改密度预取 worker 数（P1 起只影响后台配额预取）
+## 注：P10（P1）四档全走 GPU 常驻环带后，旧的近景急件/合并预算开关已移除。
 ##
 ## 用法：
 ##   Godot --path . --resolution 1280x720 --script res://tools/diag_fps_move.gd -- --speed=42 --run=10
@@ -49,7 +48,7 @@ var _nearvis_on: bool = true
 var _workers: int = -1
 var _pf_all: Array = []
 var _pf_slow: Array = []
-const PF_NAMES := ["near_step", "rebuild_start", "busy", "near_collect", "near_verify", "near_flush", "flush_tiers", "total"]
+const PF_NAMES := ["prep", "gpu_step", "grid_tick", "res4", "res5", "res6", "res7", "total"]
 
 var _run_start_us: int = 0
 var _last_us: int = 0
@@ -116,21 +115,12 @@ func _initialize() -> void:
 func _apply_switches() -> void:
 	if _scatter == null or not is_instance_valid(_scatter) or _switches_applied:
 		return
-	_scatter.set("near_fastlane", _near_on)
-	if _upload_us >= 0:
-		_scatter.set("flush_budget_us", _upload_us)
-	if _merge_us >= 0:
-		_scatter.set("merge_budget_us", _merge_us)
 	if _prof_on:
 		_scatter.set("profile_sections", true)
 		if _world != null:
 			_world.set("profile_apply", true)
 	if _workers >= 1:
 		_scatter.set("worker_count", _workers)
-	if not _nearvis_on:
-		var nn: Node = _scatter.get_node_or_null("Near_Feet")
-		if nn != null:
-			(nn as Node3D).visible = false
 	_switches_applied = true
 
 
@@ -156,19 +146,7 @@ func _cell_of(wx: float, wz: float) -> Vector2i:
 
 func _foot_ready() -> bool:
 	var cell: Vector2i = _cell_of(_pos.x, _pos.z)
-	if _scatter.has_method("ready_ratio"):
-		return float(_scatter.call("ready_ratio", cell)) >= 0.999
-	# 老版本（近景通道之前）没有 ready_ratio：直接查整轮的 tier0 槽位
-	var slots: Dictionary = _scatter.get("_cell_slots")
-	if not slots.has(cell):
-		return false
-	var rec: Dictionary = slots[cell]
-	if int(rec["tier"]) != 0:
-		return false
-	var arr: PackedInt32Array = rec["slots"]
-	if arr.is_empty():
-		return false
-	return true
+	return float(_scatter.call("ready_ratio", cell)) >= 0.999
 
 
 ## Object.get 只收一个参数（老版本没有这些字段，会返回 null）。
@@ -178,8 +156,8 @@ func _near_write_now() -> int:
 
 
 func _near_cells_now() -> int:
-	var v: Variant = _scatter.get("_near_cells")
-	return (v as Dictionary).size() if v != null else 0
+	var st: Dictionary = _scatter.stats()
+	return int(st.get("near_cells", 0))
 
 
 func _pct(a: Array, q: float) -> float:
@@ -211,7 +189,11 @@ func _process(_delta: float) -> bool:
 			_place()
 			_placed = true
 			return false
-		if not _rings_ready() or bool(_scatter.get("_busy")) or int(_scatter.get("_total")) <= 0:
+		var st0: Dictionary = _scatter.stats()
+		if not _rings_ready() or bool(st0.get("busy", true)) or int(st0.get("total", 0)) <= 0:
+			return false
+		if not bool(st0.get("gpu_ready", false)) or int(st0.get("gpu_ring_missing", 99)) > 0 \
+				or int(st0.get("gpu_dense_pending", 99)) > 0:
 			return false
 		# 固定热机 1.5s：不能拿「脚下已就绪」当门槛，因为那正是被测对象
 		# （近景关掉时 42m/s 脚下永远等不到整轮的 tier0，会把门槛卡死）。
@@ -228,8 +210,7 @@ func _process(_delta: float) -> bool:
 		for i in range(PF_NAMES.size()):
 			_pf_all.append([])
 			_pf_slow.append([])
-		print("FPS_START nearflag=%s near_write=%d" % [
-			str(_scatter.get("near_fastlane")), _near_write_now()])
+		print("FPS_START gpu_rings=4 near_write=%d" % _near_write_now())
 		if not _grass_on:
 			_scatter.set_process(false)
 		return false
@@ -284,7 +265,7 @@ func _process(_delta: float) -> bool:
 		_gen_seen = gen
 		_rebuilds += 1
 		_sec_rebuilds += 1
-		_last_gen_ms = int(_scatter.get("_last_ms"))
+		_last_gen_ms = int(_scatter.stats().get("build_ms", 0))
 
 	# 每秒一行
 	_sec_frames += 1

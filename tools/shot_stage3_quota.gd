@@ -1,5 +1,6 @@
 extends SceneTree
-## 阶段 3 同机位截图：解析配额 vs 旧逐点拒绝，平视 + 俯视，1:1 视口。
+## 阶段 3 同机位截图：解析配额四档 GPU 环带，平视 + 俯视，1:1 视口。
+## （P10 P1 起旧逐点拒绝 CPU 渲染已删除，不再做 legacy 对照截图。）
 ## 用法：Godot --path . --resolution 1280x720 --script res://tools/shot_stage3_quota.gd
 
 const OUT := "E:/GodotProjects/TerrainGenrator/baseline/stage3_quota"
@@ -147,27 +148,9 @@ func _process(_delta: float) -> bool:
 		_step = 2
 		return false
 	if _step == 2:
-		_scatter.set("quota_mode", false)
-		_scatter.call("_reset_cache")
-		_force_rebuild()
-		_step = 3
-		_wait = 0
-		return false
-	if _step == 3:
-		if _wait < 8:
-			_wait += 1
-			return false
-		if not _settled():
-			return false
-		_request(OUT + "/03_legacy_eye.png", "eye")
-		_step = 4
-		return false
-	if _step == 4:
-		_request(OUT + "/04_legacy_top.png", "top")
-		_step = 5
-		return false
-	if _step == 5:
-		print("SHOT done")
+		# P10（P1）：四档全迁 GPU 常驻环带后，旧「逐点拒绝」CPU 渲染路径已移除；
+		# 只保留当前配额渲染的同机位平视/俯视两张截图（quota_mode 仅作 CPU 对照开关）。
+		print("SHOT done (P1 GPU rings only)")
 		quit()
 		return true
 	return false

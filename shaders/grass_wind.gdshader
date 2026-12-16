@@ -66,17 +66,21 @@ uniform float mid_dist = 40.0;
 uniform vec2 field_origin = vec2(0.0);
 uniform vec3 cam_pos = vec3(0.0);
 
-// ---- P10：tier0 显卡常驻环带 ----
-// MultiMesh 实例编号 → (格偏移, 格内序号)；位置/朝向/高度/色调全部由世界格整数 hash
-// + 高度网格纹理现算（与 CPU 的 quota 点集/打包逐式一致）。实例缓冲启动传一次，
-// 移动时只改 gpu_cam_cell；被配额剔除的实例整株退化。
+// ---- P10（P1）：四档显卡常驻环带 ----
+// MultiMesh 实例编号 → (格索引, 格内席位)：格索引查该档 N×1 配额表得到相对相机格的
+// 偏移 (dx,dz) 与该格配额 n0；格内席位 k×stride 是同一序列的 LOD 子集起点。
+// 位置/朝向/高度/色调全部由世界格整数 hash + 高度网格纹理现算（与 CPU quota 点集
+// 逐式一致）。实例缓冲启动传一次，移动时只更新很小的配额纹理与 gpu_cam_cell。
 uniform float gpu_mode = 0.0;
 uniform int gpu_seed = 1337;
 uniform float gpu_tile = 8.0;
 uniform vec2 gpu_cam_cell = vec2(0.0, 0.0);
-uniform sampler2D gpu_grid_tex : filter_nearest, repeat_disable;   // 65×65 RGBAF: y, nx, nz, growth
-uniform sampler2D gpu_ring_tex : filter_nearest, repeat_disable;   // 5×5 RGBAF: 每格配额 n0
+uniform sampler2D gpu_grid_tex : filter_nearest, repeat_disable;   // n×n RGBAF: y, nx, nz, growth
+uniform sampler2D gpu_ring_tex : filter_nearest, repeat_disable;   // N×1 RGBAF: (dx, dz, n0, 1)
 uniform sampler2D gpu_perm_tex : filter_nearest, repeat_disable;   // 1600×4 RGBAF: 4 份置换表
+uniform int gpu_stride = 1;       // 本档下标步长（1/2/10/30）
+uniform int gpu_seats = 1600;     // 本档每格实例池席位 ceil(1600/stride)
+uniform int gpu_ring_cells = 25;  // 本档环带格数（配额纹理宽度）
 uniform vec2 gpu_grid_origin = vec2(0.0, 0.0);
 uniform vec2 gpu_grid_inv = vec2(1.0, 1.0);
 uniform float gpu_grid_n = 2.0;
@@ -166,17 +170,17 @@ void vertex() {
 	bool gpu_invalid = false;
 
 	if (gpu_mode > 0.5) {
-		// 5×5 近景环：实例池 = 25 格 × 1600 株。ci 决定相对相机格的偏移，k 是格内序号。
+		// 四档统一环带：实例池 = 环带格数 × gpu_seats。ci 是环带格索引，k 是格内席位。
 		int iid = INSTANCE_ID;
-		int k = iid % 1600;
-		int ci = iid / 1600;
-		int dxr = (ci % 5) - 2;
-		int dzr = (ci / 5) - 2;
+		int k = iid % gpu_seats;
+		int ci = iid / gpu_seats;
+		vec4 rin = textureLod(gpu_ring_tex, vec2((float(ci) + 0.5) / float(gpu_ring_cells), 0.5), 0.0);
+		ivec2 rel = ivec2(int(floor(rin.r + 0.5)), int(floor(rin.g + 0.5)));
 		ivec2 wc = ivec2(int(floor(gpu_cam_cell.x + 0.5)),
-				int(floor(gpu_cam_cell.y + 0.5))) + ivec2(dxr, dzr);
-		vec2 ruv = (vec2(float(dxr + 2), float(dzr + 2)) + 0.5) / 5.0;
-		int n0 = int(floor(textureLod(gpu_ring_tex, ruv, 0.0).r + 0.5));
-		if (k >= n0) {
+				int(floor(gpu_cam_cell.y + 0.5))) + rel;
+		int n0 = int(floor(rin.b + 0.5));
+		int kk = k * gpu_stride;
+		if (kk >= n0) {
 			// 超出该格配额：不在这里 return（Godot 禁止 vertex 里 return），
 			// 记标志后整株折成一点并跳过风/纹理计算。
 			gpu_invalid = true;
@@ -185,14 +189,14 @@ void vertex() {
 			// 位置：与 CPU quota 点集完全同式（置换表 + 偏移 + 抖动）。
 			int pidx = clamp(int(gpu_hash2(wc.x, wc.y, gpu_seed + 601) * 4.0), 0, 3);
 			int off = int(gpu_hash2(wc.x, wc.y, gpu_seed + 602) * 1600.0) % 1600;
-			float puv_x = (float((k + off) % 1600) + 0.5) / 1600.0;
+			float puv_x = (float((kk + off) % 1600) + 0.5) / 1600.0;
 			float puv_y = (float(pidx) + 0.5) / 4.0;
 			int slot = int(textureLod(gpu_perm_tex, vec2(puv_x, puv_y), 0.0).r + 0.5);
 			int gx = slot % 40;
 			int gz = slot / 40;
 			float cell_m = gpu_tile / 40.0;
-			float h1 = gpu_hash2(wc.x * 1600 + k, wc.y * 1600 - k, gpu_seed + 501);
-			float h2 = gpu_hash2(wc.x * 1600 + k + 911, wc.y * 1600 - k - 577, gpu_seed + 502);
+			float h1 = gpu_hash2(wc.x * 1600 + kk, wc.y * 1600 - kk, gpu_seed + 501);
+			float h2 = gpu_hash2(wc.x * 1600 + kk + 911, wc.y * 1600 - kk - 577, gpu_seed + 502);
 			float lx = (float(gx) + 0.15 + h1 * 0.7) * cell_m;
 			float lz = (float(gz) + 0.15 + h2 * 0.7) * cell_m;
 			float wx = float(wc.x) * gpu_tile + lx;

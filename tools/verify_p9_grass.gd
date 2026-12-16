@@ -65,8 +65,12 @@ func _settled() -> bool:
 	for i in range(mini(tiers.size(), packed.size())):
 		if int(tiers[i]) != int(packed[i]):
 			uploaded = false
-	return bool(g.get("active", false)) and not bool(g.get("busy", true)) \
-		and int(g.get("total", 0)) > 50000 and uploaded
+	if not (bool(g.get("active", false)) and not bool(g.get("busy", true)) \
+			and int(g.get("total", 0)) > 50000 and uploaded):
+		return false
+	if not bool(g.get("gpu_ready", false)):
+		return false
+	return int(g.get("gpu_ring_missing", 99)) == 0 and int(g.get("gpu_dense_pending", 99)) == 0
 
 
 func _initialize() -> void:
@@ -92,14 +96,20 @@ func _initialize() -> void:
 	_check(gf.contains("hurricane_on"), "hurricane_field_layer", "P5 草层同参飓风")
 	_check(tw.contains("_apply_hurricane_params"), "hurricane_param_sync", "TerrainWorld 统一灌飓风参数")
 
-	# 1/2) 缓存 + 并行
-	_check(gs.contains("_cell_slots"), "cache_slot_table", "稳定 slot 表")
-	_check(gs.contains("_cell_pack"), "cache_cell_pack", "逐 cell 打包缓存")
-	_check(gs.contains("_tier_dirty") and gs.contains("_mm[tier].buffer = _tier_buf[tier]"),
-			"cache_bulk_upload", "整块提交：每档一次 buffer 赋值")
-	_check(gs.contains("add_group_task"), "parallel_group_task", "工作线程组并行生成")
-	_check(gs.contains("_worker_out[wi]"), "parallel_disjoint_write", "每 worker 独立结果数组")
-	_check(gs.contains("_rt_sample(_rg_data"), "height_coupling_growth", "草高乘地形生长因子")
+	# 1/2) P10（P1）四档 GPU 常驻环带 + 后台密度预取
+	_check(gs.contains("_gpu_rings") and gs.contains("_gpu_build_ring"),
+			"gpu_ring_models", "四档固定环带格表与实例池")
+	_check(gs.contains("gpu_ring_tex") and gs.contains("gpu_perm_tex"),
+			"gpu_ring_quota_tex", "环带配额纹理 + 置换表纹理上传")
+	_check(gs.contains("_dens_cache") and gs.contains("CoverageField.sample"),
+			"density_prefetch_cache", "密度配额后台预取缓存")
+	_check(not gs.contains("_cell_slots") and not gs.contains("_tier_buf"),
+			"legacy_slot_system_removed", "旧逐格槽位/整档缓冲已移除")
+	_check(gs.contains("add_group_task") and gs.contains("_dens_worker"),
+			"parallel_group_task", "工作线程组并行预取密度")
+	_check(gs.contains("_dens_out[wi]"), "parallel_disjoint_write", "每 worker 独立结果数组")
+	_check(gs.contains("_rt_sample_hg(rg, wx, wz, rn, rect)"), "height_coupling_growth",
+			"草高乘地形生长因子")
 
 	# 4) 高度图耦合数学：seed 变化 → 密度不同；坡度/海拔 → 单调下降
 	_main = (load("res://Main.tscn") as PackedScene).instantiate()
@@ -138,49 +148,42 @@ func _process(_delta: float) -> bool:
 		_step = 1
 		return false
 
-	# 同中心强制 rebuild（模拟转身触发）：应缓存命中、槽位复用。
+	# 同中心强制 rebuild：不重写实例缓冲、不换环带配额、不触发网格重算。
 	if _step == 1:
 		if _f - _step_frame < 10:
 			return false
 		var sc: Node = _high.scatter
 		var c0: Vector2i = sc.get("_center")
 		var focus: Vector3 = sc.call("_camera_pos")
-		var before_hits: int = int(sc.get("_cache_hits"))
-		var wm: Array = sc.get("_tier_write")
-		_p0_write = int(wm[0]) + int(wm[1]) + int(wm[2]) + int(wm[3])
-		_p0_cells = int(sc.get("_build_cells").size())
+		var st0: Dictionary = sc.stats()
+		_gen_before = int(st0.get("generation", 0))
+		_counts_before = (st0.get("gpu_ring_instances", []) as Array).duplicate()
+		_bufs_before = _snapshot_buffers()
 		sc.call("_start_rebuild", c0, focus)
 		_step_frame = _f
 		_step = 2
-		_p0_hits = before_hits
-		_p0_reuse = 0
 		return false
 
 	if _step == 2:
 		if not _settled():
 			return false
 		var sc: Node = _high.scatter
-		var hits: int = int(sc.get("_cache_hits")) - _p0_hits
-		var wm: Array = sc.get("_tier_write")
-		var write_sum: int = int(wm[0]) + int(wm[1]) + int(wm[2]) + int(wm[3])
-		var cells: int = int(sc.get("_build_cells").size())
-		print("P9 same-center rebuild hits=", hits, " cells=", cells,
-			" write ", _p0_write, "->", write_sum)
-		_check(float(hits) / maxf(float(_p0_cells), 1.0) > 0.75,
-			"cache_hit_on_rebuild", "同中心重建缓存命中率 %.0f%% (%d/%d)" % [
-				float(hits) / maxf(float(_p0_cells), 1.0) * 100.0, hits, _p0_cells])
-		# 相机在 settle 与手动 rebuild 之间可能有微小移动，少量新 cell 进入视野是合理的；
-		# 关键是绝不出现"整批重建"（high-water 翻倍）。增量应远小于 10%。
-		_check(float(write_sum - _p0_write) / maxf(float(_p0_write), 1.0) < 0.10,
-			"no_slot_churn", "同中心重建仅增量分配槽位（high-water %d -> %d, +%.1f%%）" % [
-				_p0_write, write_sum,
-				float(write_sum - _p0_write) / maxf(float(_p0_write), 1.0) * 100.0])
-		# 移动 1 格：少量 cell 变化，大部分命中缓存
-		var c1: Vector2i = (sc.get("_center") as Vector2i) + Vector2i(1, 0)
-		var focus: Vector3 = sc.call("_camera_pos")
-		var h1: int = int(sc.get("_cache_hits"))
-		sc.call("_start_rebuild", c1, focus)
-		_p1_hits = h1
+		var st1: Dictionary = sc.stats()
+		var gen1: int = int(st1.get("generation", 0))
+		var counts1: Array = st1.get("gpu_ring_instances", [])
+		print("P9 same-center rebuild gen=", _gen_before, "->", gen1,
+				" counts=", str(counts1))
+		_check(gen1 >= _gen_before + 1, "rebuild_bookkept",
+				"同中心重建 generation %d→%d" % [_gen_before, gen1])
+		_check(_buffers_equal(_bufs_before, _snapshot_buffers()), "pool_zero_reupload",
+				"同中心重建四档实例池缓冲零重写")
+		_check(counts1 == _counts_before, "ring_quota_stable",
+				"同中心重建四档株数不变 %s" % str(counts1))
+		# 实际移动 1 格（把玩家/相机与世界中心一起挪一格）：环带跟随、缓冲仍零重写。
+		var tile: float = float(sc.get("tile_size"))
+		_player.global_position = _player.global_position + Vector3(tile, 0.0, 0.0)
+		_world.center = Vector2(_player.global_position.x, _player.global_position.z)
+		_world.recentre()
 		_step_frame = _f
 		_step = 3
 		return false
@@ -189,10 +192,16 @@ func _process(_delta: float) -> bool:
 		if not _settled():
 			return false
 		var sc: Node = _high.scatter
-		var hits: int = int(sc.get("_cache_hits")) - _p1_hits
-		print("P9 move-1-cell hits=", hits)
-		_check(hits > 300, "cache_hit_on_move", "移动一格仍命中缓存 %d 个 cell" % hits)
-
+		var st2: Dictionary = sc.stats()
+		var cam2: Vector2i = Vector2i(st2.get("gpu_cam_cell", Vector2i.ZERO))
+		var p2: Vector3 = sc.call("_camera_pos")
+		var want: Vector2i = Vector2i(floori(p2.x / float(sc.get("tile_size"))),
+				floori(p2.z / float(sc.get("tile_size"))))
+		_check(cam2 == want and int(st2.get("gpu_ring_missing", 99)) == 0,
+				"move_1_cell_rings_follow",
+				"移动一格后相机格=%s 环带配额完整" % str(cam2))
+		_check(_buffers_equal(_bufs_before, _snapshot_buffers()), "pool_zero_reupload_after_move",
+				"移动一格后四档实例池缓冲仍零重写")
 		# 4) 高度图耦合：不同 seed 的同点 traits 必须不同
 		var p0: Vector2 = _world.call("grass_traits_at", 12.0, 34.0, 100.0, 0.1)
 		var old_seed: int = _world.seed
@@ -234,6 +243,32 @@ var _p0_reuse: int = 0
 var _p0_write: int = 0
 var _p0_cells: int = 0
 var _p1_hits: int = 0
+var _gen_before: int = 0
+var _counts_before: Array = []
+var _bufs_before: Array = []
+
+
+func _snapshot_buffers() -> Array:
+	var out: Array = []
+	var sc: Node = _high.scatter
+	for ring: Dictionary in (sc.get("_gpu_rings") as Array):
+		var mm: MultiMesh = ring["mm"]
+		out.append((mm.buffer as PackedFloat32Array).duplicate())
+	return out
+
+
+func _buffers_equal(a: Array, b: Array) -> bool:
+	if a.size() != b.size() or a.is_empty():
+		return false
+	for t in range(a.size()):
+		var x: PackedFloat32Array = a[t]
+		var y: PackedFloat32Array = b[t]
+		if x.size() != y.size():
+			return false
+		for i in range(x.size()):
+			if x[i] != y[i]:
+				return false
+	return true
 
 
 func _finish() -> void:

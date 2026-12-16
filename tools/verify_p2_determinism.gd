@@ -39,7 +39,12 @@ func _settled() -> bool:
 		return false
 	if (_world._decor_lists as Dictionary).is_empty():
 		return false
-	return int(_scatter.get("_busy")) == 0 and int(_scatter.get("_total")) > 0
+	var st: Dictionary = _scatter.stats()
+	if bool(st.get("busy", true)) or int(st.get("total", 0)) <= 0:
+		return false
+	if not bool(st.get("gpu_ready", false)):
+		return false
+	return int(st.get("gpu_ring_missing", 99)) == 0 and int(st.get("gpu_dense_pending", 99)) == 0
 
 func _initialize() -> void:
 	var packed := load("res://Main.tscn") as PackedScene
@@ -71,29 +76,31 @@ func _decor_map(center: Vector2) -> Dictionary:
 		out[kind] = m
 	return out
 
-## 取当前已打包草实例的世界签名。key 用绝对世界坐标，value 含完整 16 float，
-## 因此滑格后若复用 pack 的 field_origin/高度/法线不一致，这里会立刻暴露。
-func _grass_world_map(center: Vector2) -> Dictionary:
+## P1：从四档 GPU 环带的配额纹理读出「当前可见的每格 tier + n0」，再用 CPU 解析配额
+## 点集算出该格内容签名。同 (世界格, tier) 在滑格前后必须完全一致——不依赖玩家中心。
+func _grass_world_map(_center: Vector2) -> Dictionary:
 	var out: Dictionary = {}
-	var tile: float = float(_scatter.get("tile_size"))
-	var packs: Dictionary = _scatter.get("_cell_pack")
-	for z in range(-6, 7):
-		for i in range(-6, 7):
-			var cc: Vector2i = Vector2i(
-					floori((center.x + float(i) * 12.0) / tile),
-					floori((center.y + float(z) * 12.0) / tile))
-			var by_tier: Dictionary = packs.get(cc, {})
-			if by_tier.is_empty():
-				continue
-			var tier: int = int(by_tier.keys()[0])
-			var buf: PackedFloat32Array = by_tier.get(tier, PackedFloat32Array())
-			for k in range(buf.size() / 16):
-				var o: int = k * 16
-				var key: String = "%.2f|%.2f" % [buf[o + 9], buf[o + 11]]
-				var vals: Array = []
-				for f in range(16):
-					vals.append("%.4f" % buf[o + f])
-				out[key] = "%d|%s" % [tier, str(vals)]
+	var sc = _scatter
+	var rings: Array = sc.get("_gpu_rings")
+	if rings.size() < 4:
+		return out
+	var cam_cell: Vector2i = sc.get("_gpu_cam_cell")
+	for t in range(4):
+		var ring: Dictionary = rings[t]
+		var tex: ImageTexture = ring["tex"]
+		if tex == null:
+			continue
+		var data: PackedFloat32Array = ring["data"]
+		var cells: Array = ring["cells"]
+		if data.size() != cells.size() * 4:
+			continue
+		for i in range(cells.size()):
+			var o := Vector2i(roundi(data[i * 4]), roundi(data[i * 4 + 1]))
+			var cell: Vector2i = cam_cell + o
+			var n0: int = roundi(data[i * 4 + 2])
+			var pts: PackedFloat32Array = sc.call("_runtime_chunk_points_quota", cell, t, {})
+			var key: String = "%d,%d|%d" % [cell.x, cell.y, t]
+			out[key] = "%d|%d|%d" % [n0, pts.size() / 2, hash(pts)]
 	return out
 
 

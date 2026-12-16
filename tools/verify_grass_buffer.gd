@@ -1,21 +1,21 @@
 extends SceneTree
-## 校验「整块 buffer 提交」的布局契约（只读）。
+## P10（P1）实例池与环带配额纹理契约校验（只读）。
 ##
-## 现在四档草的实例数据只有一份真相：行主序的 _tier_buf，直接喂给
-## MultiMesh.buffer。列主序的 pack（right / up*s / forward + pos + custom）
-## 在写入时转置一次。转置写错不会崩、也不会被确定性测试发现（那个读的是 pack），
-## 只会让草躺倒或叠在一起，所以单独锁一条：写进 MultiMesh 的实例必须等于
-## pack 的转置。
-##
-## 断言对象是 MultiMesh.buffer 本身（真正喂显卡的那块），不是
-## get_instance_transform()：后者读的是引擎内部的镜像缓存，只要中途发生过一次
-## instance_count 变更就会被清成零 —— 同一份代码时会 0 fail、时全 fail（实测），
-## 拿它当判据等于在测缓存的时序而不是数据。
+## 四档草的实例缓冲现在只是「恒等矩阵占位 + 固定池大小」：真正的位置/姿态/高度由顶点着色器
+## 按 INSTANCE_ID → 环带格(ci) × 格内席位(k) 现算。所以这里锁三件事：
+##  1) 每个 MultiMesh 池大小 = 环带格数 × ceil(1600/stride)，缓冲全为恒等矩阵（启动一次后不再写）；
+##  2) 每档环带配额纹理是 N×1 RGBAF：第 i 个 texel 的 (r,g,b) = (格相对偏移 dx, dz, 配额 n0)，
+##     且 n0 与 CoverageField 逐格一致（着色器就是按这个坐标解环带）；
+##  3) 高度/法线/生长网格纹理已上传（n×n，n≥71），stats 四档株数 = 配额纹理汇总。
 ##
 ## 用法：
 ##   Godot --path . --resolution 1280x720 --script res://tools/verify_grass_buffer.gd
 
 const SPAWN := Vector3(-94000.0, 0.0, 170800.0)
+const TILE: float = 8.0
+const STEPS: Array[int] = [1, 2, 10, 30]
+const EXPECT_CELLS: Array[int] = [25, 104, 244, 236]
+const EXPECT_POOLS: Array[int] = [40000, 83200, 39040, 12744]
 
 var _main: Node
 var _world
@@ -34,21 +34,53 @@ func _initialize() -> void:
 	_world = _main.get_node("TerrainWorld")
 
 
+func _rings_ready() -> bool:
+	for r in _world._rings:
+		if int(r["task"]) >= 0 or r.get("pending") != null:
+			return false
+	return true
+
+
+func _settled() -> bool:
+	if _scatter == null or not is_instance_valid(_scatter):
+		return false
+	if not _rings_ready() or bool(_world._decor_busy):
+		return false
+	var st: Dictionary = _scatter.stats()
+	if bool(st.get("busy", true)) or int(st.get("total", 0)) <= 0:
+		return false
+	if not bool(st.get("gpu_ready", false)):
+		return false
+	if int(st.get("gpu_ring_missing", 99)) > 0 or int(st.get("gpu_dense_pending", 99)) > 0:
+		return false
+	return true
+
+
+func _fail_msg(msg: String) -> void:
+	_fail += 1
+	if _fail <= 12:
+		print("BUFFER FAIL ", msg)
+
+
 func _process(_delta: float) -> bool:
 	if _done:
 		return true
 	_frame += 1
+	if _frame > 3000:
+		_fail_msg("timeout frame=%d" % _frame)
+		_finish()
+		return true
 	if _scatter == null or not is_instance_valid(_scatter):
 		_scatter = _main.get_node_or_null("HighDensityGrass/GrassScatterHighDensity")
+	if _scatter == null or _frame == 1:
 		return false
-	if _world == null:
+	if _frame == 2:
+		var gy: float = _world.ground_height(SPAWN.x, SPAWN.z)
+		_main.get_node("Player").global_position = Vector3(SPAWN.x, maxf(gy, _world.sea) + 1.8, SPAWN.z)
+		_world.center = Vector2(SPAWN.x, SPAWN.z)
+		_world.recentre(true)
 		return false
-	var gy: float = _world.ground_height(SPAWN.x, SPAWN.z)
-	_main.get_node("Player").global_position = Vector3(SPAWN.x, maxf(gy, _world.sea) + 1.8, SPAWN.z)
-	_world.center = Vector2(SPAWN.x, SPAWN.z)
-	_world.recentre()
-	# 等整轮落地并稳定几帧
-	if bool(_scatter.get("_busy")) or int(_scatter.get("_total")) <= 0:
+	if not _settled():
 		_settle = 0
 		return false
 	_settle += 1
@@ -57,57 +89,108 @@ func _process(_delta: float) -> bool:
 	_check_all()
 	_done = true
 	print("BUFFER_VERIFY checked=%d fail=%d %s" % [
-		_checked, _fail, "[]" if _fail == 0 else "[见上方 FAIL]"])
+			_checked, _fail, "[]" if _fail == 0 else "[见上方 FAIL]"])
 	return true
 
 
+func _finish() -> void:
+	_done = true
+	print("BUFFER_VERIFY checked=%d fail=%d %s" % [
+			_checked, _fail, "[]" if _fail == 0 else "[见上方 FAIL]"])
+
+
 func _check_all() -> void:
-	var mm: Array = _scatter.get("_mm")
-	var pack_all: Dictionary = _scatter.get("_cell_pack")
-	var cell_slots: Dictionary = _scatter.get("_cell_slots")
-	var dirty: Array = _scatter.get("_tier_dirty")
-	var tiers_checked: Dictionary = {}
-	for cell: Vector2i in cell_slots.keys():
-		var rec: Dictionary = cell_slots[cell]
-		var tier: int = int(rec["tier"])
-		if tiers_checked.has(tier):
-			continue
-		# 提交必须真的发生过：还有脏档就说明这一档没上屏，比数据错更严重。
-		if bool(dirty[tier]):
-			_fail += 1
-			print("BUFFER FAIL not_flushed tier=%d（收尾帧应已提交）" % tier)
-		var packs: Dictionary = pack_all.get(cell, {})
-		if not packs.has(tier):
-			continue          # 这一格的新档还在 worker 里，跳过
-		var pack: PackedFloat32Array = packs[tier]
-		var slots: PackedInt32Array = rec["slots"]
-		var n: int = mini(slots.size(), 40)     # 每档抽 40 株足够
-		var got_all: PackedFloat32Array = (mm[tier] as MultiMesh).buffer
-		for k in range(n):
-			var s: int = slots[k]
-			var src: int = k * 16
-			var dst: int = s * 16
-			_checked += 1
-			# 行主序 12 个基向量位：row 0/1/2 = right/up*s/forward 的三分量，
-			# row 3 = 平移；pack 是列主序（每行 3 个分量连排）。
-			var bad: String = ""
-			for f in range(12):
-				var row: int = f / 4
-				var col: int = f % 4
-				var want: float = pack[src + (col * 3 + row) if row < 3 else (9 + col)]
-				if absf(got_all[dst + f] - want) > 0.002:
-					bad = "row%d=%.3f want=%.3f" % [f, got_all[dst + f], want]
+	var sc: Node = _scatter
+	var st: Dictionary = sc.stats()
+	var rings: Array = sc.get("_gpu_rings")
+	var ws: int = int(_world.seed)
+	var cam: Vector2i = Vector2i(st.get("gpu_cam_cell", Vector2i.ZERO))
+	var counts: Array = []
+	var sum_counts: int = 0
+	var pools: Array = []
+	if rings.size() != 4:
+		_fail_msg("rings=%d != 4" % rings.size())
+		return
+	for t in range(4):
+		var ring: Dictionary = rings[t]
+		var cells: Array = ring["cells"]
+		var stride: int = int(ring["stride"])
+		var seats: int = int(ring["seats"])
+		var pool: int = int(ring["pool"])
+		counts.append(int(ring["instances"]))
+		sum_counts += int(ring["instances"])
+		pools.append(pool)
+		if cells.size() != EXPECT_CELLS[t]:
+			_fail_msg("tier=%d cells=%d want=%d" % [t, cells.size(), EXPECT_CELLS[t]])
+		if pool != EXPECT_POOLS[t] or seats != (1600 + stride - 1) / stride \
+				or pool != cells.size() * seats:
+			_fail_msg("tier=%d pool=%d want=%d seats=%d stride=%d" % [
+					t, pool, EXPECT_POOLS[t], seats, stride])
+		# 固定实例池：MultiMesh 尺寸 + 全恒等矩阵缓冲
+		var mm: MultiMesh = ring["mm"]
+		if mm.instance_count != pool or mm.visible_instance_count != pool:
+			_fail_msg("tier=%d multimesh count=%d/%d want=%d" % [
+					t, mm.instance_count, mm.visible_instance_count, pool])
+		var buf: PackedFloat32Array = mm.buffer
+		if buf.size() != pool * 16:
+			_fail_msg("tier=%d buffer size=%d want=%d" % [t, buf.size(), pool * 16])
+		else:
+			for i in range(pool):
+				var o: int = i * 16
+				_checked += 1
+				if buf[o] != 1.0 or buf[o + 5] != 1.0 or buf[o + 10] != 1.0:
+					_fail_msg("tier=%d pool[%d] not identity" % [t, i])
 					break
-			if bad == "":
-				for f in range(4):
-					if absf(got_all[dst + 12 + f] - pack[src + 12 + f]) > 0.002:
-						bad = "custom%d=%.3f want=%.3f" % [f, got_all[dst + 12 + f], pack[src + 12 + f]]
-						break
-			if bad != "":
-				_fail += 1
-				if _fail <= 3:
-					print("BUFFER FAIL tier=%d slot=%d %s" % [tier, s, bad])
-		tiers_checked[tier] = true
-		if tiers_checked.size() == 4:
-			break
-	print("BUFFER tiers=%s" % str(tiers_checked.keys()))
+		# 环带配额纹理：N×1 RGBAF，逐 texel = (dx, dz, n0, 1)
+		var tex: ImageTexture = ring["tex"]
+		if tex == null or ring["origin"] != cam:
+			_fail_msg("tier=%d ring tex/origin not aligned (tex=%s origin=%s cam=%s)" % [
+					t, str(tex != null), str(ring["origin"]), str(cam)])
+			continue
+		# 纹理尺寸查纹理本身；逐 texel 内容读同源 CPU 备份 ring["data"]
+		# （headless dummy 渲染器不保证 ImageTexture.update 后可回读像素）。
+		var tsz: Vector2 = tex.get_size()
+		if tsz != Vector2(float(cells.size()), 1.0):
+			_fail_msg("tier=%d ring tex size=%s want=%s" % [
+					t, str(tsz), str(Vector2(float(cells.size()), 1.0))])
+		var data: PackedFloat32Array = ring["data"]
+		if data.size() != cells.size() * 4:
+			_fail_msg("tier=%d ring data size=%d want=%d" % [
+					t, data.size(), cells.size() * 4])
+			continue
+		for i in range(cells.size()):
+			var o: Vector2i = cells[i]
+			var wc: Vector2i = cam + o
+			var n0: int = int(sc.call("_gpu_dense_compute", wc, ws))
+			var dx: int = roundi(data[i * 4])
+			var dz: int = roundi(data[i * 4 + 1])
+			var dn: int = roundi(data[i * 4 + 2])
+			_checked += 1
+			if dx != o.x or dz != o.y or dn != n0:
+				_fail_msg("tier=%d cell[%d] data=(%d,%d,%d) want=(%d,%d,%d) wc=%s" % [
+						t, i, dx, dz, dn, o.x, o.y, n0, str(wc)])
+				break
+	# stats 与环带汇总一致
+	if st.get("tiers", []) != counts or st.get("packed", []) != counts:
+		_fail_msg("stats tiers/packed=%s/%s want=%s" % [
+				str(st.get("tiers")), str(st.get("packed")), str(counts)])
+	if int(st.get("total", 0)) != sum_counts or int(st.get("gpu_ring_inst", -1)) != sum_counts:
+		_fail_msg("stats total=%d ring_inst=%d want=%d" % [
+				int(st.get("total", -1)), int(st.get("gpu_ring_inst", -2)), sum_counts])
+	if st.get("gpu_ring_pools", []) != EXPECT_POOLS:
+		_fail_msg("stats pools=%s want=%s" % [str(st.get("gpu_ring_pools")), str(EXPECT_POOLS)])
+	if st.get("gpu_ring_cells", []) != EXPECT_CELLS:
+		_fail_msg("stats cells=%s want=%s" % [str(st.get("gpu_ring_cells")), str(EXPECT_CELLS)])
+	# 高度/法线/生长网格纹理
+	var gtex: ImageTexture = sc.get("_gpu_grid_tex")
+	if gtex == null:
+		_fail_msg("gpu_grid_tex null")
+	else:
+		var gimg: Image = gtex.get_image()
+		var gn: int = gimg.get_width() if gimg != null else -1
+		if gimg == null or gn < 71 or gimg.get_height() != gn \
+				or gimg.get_format() != Image.FORMAT_RGBAF:
+			_fail_msg("grid image bad n=%d fmt=%d" % [
+					gn, gimg.get_format() if gimg != null else -1])
+	print("BUFFER tiers_pools=%s counts=%s total=%d grid_n=%d" % [
+			str(pools), str(counts), sum_counts, int(sc.get("_gpu_grid_tex_n"))])

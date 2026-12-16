@@ -125,7 +125,9 @@ func _process(delta: float) -> bool:
 
 	if _step == 4:
 		# 3) 运行时动态：换 seed 后草场仍能生成（无烘焙绑定）。
-		_world.call("configure", 20261208, "archipelago", true, true)
+		# 注意：20261208/archipelago 在出生点这片是海洋（CoverageField 密度=0，本来就不该有草），
+		# 这里换一个出生点有草的 seed=9 验证运行时重建路径。
+		_world.call("configure", 9, "default_v33", true, true)
 		_player.call_deferred("_snap_to_ground")
 		_next()
 		return false
@@ -134,6 +136,10 @@ func _process(delta: float) -> bool:
 		if _f - _step_f < 60 or not _rings_ready():
 			return false
 		var g2: Dictionary = _high.stats()
+		if (bool(g2.get("busy", true)) or int(g2.get("total", 0)) <= 0 \
+				or not bool(g2.get("gpu_ready", false)) \
+				or int(g2.get("gpu_dense_pending", 99)) > 0) and _f - _step_f < 1500:
+			return false
 		_assert(int(g2.get("total", 0)) > 50000, "换 seed 后运行时草场仍生成")
 		_shot("05_new_seed")
 		_next()
