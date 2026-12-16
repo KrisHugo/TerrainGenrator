@@ -158,6 +158,15 @@ const SHADER_PARAMS: Dictionary = {
 	"grass_hurricane_strength": 2.6,  # 额外弯折量（米，1.2m 草叶 = 压到近地面）
 	"grass_hurricane_wavelength": 42.0, # 空间波前宽度（米）
 	"grass_hurricane_speed": 26.0,    # 波前推进速度（米/秒）
+	# S1 风格化草影（零额外 pass，全在 grass_wind / toon_terrain 片元里）：
+	# 1) 草自身两阶丛影（世界低频斑块，随风缓慢漂移）
+	"grass_self_shadow_strength": 0.28, # 丛影最大压暗幅度
+	"grass_self_shadow_scale": 0.21,    # 丛影世界频率（1/m，约 5m 一簇）
+	"grass_self_shadow_sway": 0.42,     # 丛影随风的漂移速度（米/秒 等价）
+	# 2) 地面草影（沿 sun_dir 投影的两阶草簇影）+ 3) 近景接触阴影
+	"grass_shadow_strength": 0.48,      # 地面草影压暗强度
+	"grass_shadow_contact": 0.20,       # 草根接触阴影强度（近景一圈）
+	"grass_shadow_proj": 1.5,           # 草高×1/tan(太阳高度角) 的投影长度系数
 }
 
 

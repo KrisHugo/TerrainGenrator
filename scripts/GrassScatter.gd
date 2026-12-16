@@ -1814,5 +1814,9 @@ func apply_theme(theme_name: String) -> void:
 		mat.set_shader_parameter("hurricane_strength", float(p.get("grass_hurricane_strength", 2.6)))
 		mat.set_shader_parameter("hurricane_wavelength", float(p.get("grass_hurricane_wavelength", 42.0)))
 		mat.set_shader_parameter("hurricane_speed", float(p.get("grass_hurricane_speed", 26.0)))
+		# S1 风格化草影：草自身两阶丛影（世界低频斑块，随风缓慢漂移）。
+		mat.set_shader_parameter("self_shadow_strength", float(p.get("grass_self_shadow_strength", 0.28)))
+		mat.set_shader_parameter("self_shadow_scale", float(p.get("grass_self_shadow_scale", 0.21)))
+		mat.set_shader_parameter("self_shadow_sway", float(p.get("grass_self_shadow_sway", 0.42)))
 
 

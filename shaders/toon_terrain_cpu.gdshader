@@ -24,6 +24,13 @@ uniform vec2 wind_dir = vec2(0.82, 0.57);
 uniform float carpet_strength = 0.42;
 uniform float carpet_scale = 1.9;
 uniform float carpet_fade = 520.0;
+// S1 风格化草影（零额外 pass）：覆盖场复刻 + 太阳投影两阶草影 + 近景接触阴影。
+uniform int map_seed = 1;
+uniform float cover_bias = 0.28;
+uniform float cover_width = 0.16;
+uniform float grass_shadow_strength = 0.48;
+uniform float grass_shadow_contact = 0.20;
+uniform float grass_shadow_proj = 1.5;
 // 调试可视化：0=正常 1=LOD环着色 2=法向 3=色板索引 4=斑驳密度 6=草地覆盖
 uniform int debug_view = 0;
 uniform vec3 debug_tint = vec3(1.0, 0.0, 0.0);
@@ -58,6 +65,36 @@ float vnoise(vec2 p) {
 	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+
+
+// ---- S1 草影：与 TerrainKernel.value_noise 逐位一致的哈希/值噪声 ----
+float k_hash2(int ix, int iz, int sd) {
+	uint h = uint(ix) * 374761393u + uint(iz) * 668265263u + uint(sd) * 1442695041u;
+	h = (h ^ (h >> 13u)) * 1274126177u;
+	return float(h ^ (h >> 16u)) / 4294967295.0;
+}
+float k_vnoise(vec2 p, int sd) {
+	vec2 fl = floor(p);
+	ivec2 i = ivec2(fl);
+	vec2 f = p - fl;
+	float u = f.x * f.x * f.x * (f.x * (f.x * 6.0 - 15.0) + 10.0);
+	float v = f.y * f.y * f.y * (f.y * (f.y * 6.0 - 15.0) + 10.0);
+	float a = k_hash2(i.x, i.y, sd);
+	float b = k_hash2(i.x + 1, i.y, sd);
+	float c = k_hash2(i.x, i.y + 1, sd);
+	float d = k_hash2(i.x + 1, i.y + 1, sd);
+	return (a + (b - a) * u) * (1.0 - v) + (c + (d - c) * u) * v;
+}
+// 4x4 有序抖动（与草海一致的屏幕空间固定路径，不随相机闪烁）。
+float bayer4(vec2 c) {
+	const float m[16] = float[16](
+		 0.0,  8.0,  2.0, 10.0,
+		12.0,  4.0, 14.0,  6.0,
+		 3.0, 11.0,  1.0,  9.0,
+		15.0,  7.0, 13.0,  5.0);
+	ivec2 p = ivec2(mod(floor(c), 4.0));
+	return m[p.y * 4 + p.x] / 16.0;
+}
 
 vec3 palette_color(float biome, int row) {
 	float b = clamp(floor(biome + 0.5), 0.0, 5.0);
@@ -137,6 +174,58 @@ void fragment() {
 	// P8：移除 pow(1.55) 反 gamma hack，色板统一在片元末尾转线性（与 GPU 路径同式）。
 	col = mix(col, carpet_col, grass_mask * min(carpet_strength, 0.6) * carpet_near);
 	col += vec3(0.02, 0.03, 0.01) * band_c * grass_mask * carpet_strength * carpet_near;
+
+	// ---- S1 风格化草影（零额外 pass）----
+	// 1) 与 _grass_cover / CoverageField 同源的世界低频覆盖（260m + 85m），
+	//    草海所在处地面才落影；再叠草群系 / 坡度 / 海拔门槛近似草密度。
+	float sh_big = k_vnoise(v_wpos.xz / 260.0, map_seed + 1201);
+	float sh_mid = k_vnoise(v_wpos.xz / 85.0, map_seed + 1202);
+	float sh_d = sh_big * 0.72 + sh_mid * 0.28;
+	float sh_t = clamp((sh_d - cover_bias) / max(cover_width, 0.001), 0.0, 1.0);
+	float sh_cover = sh_t * sh_t * (3.0 - 2.0 * sh_t);
+	float sh_slope = 1.0 - smoothstep(0.14, 0.44, 1.0 - n.y);
+	float sh_ab = v_wpos.y - sea_level * max(vex, 0.001);
+	float sh_high = 1.0 - smoothstep(760.0, 1180.0, sh_ab);
+	float sh_low = 0.72 + 0.28 * smoothstep(0.0, 60.0, sh_ab);
+	float sh_dens = sh_cover * grass_mask * sh_slope * sh_high * sh_low * 0.70;
+	float sh_far = 1.0 - smoothstep(110.0, 240.0, dist);
+	float sh_gate = smoothstep(0.04, 0.34, sh_dens) * sh_far;
+	if (sh_gate > 0.001) {
+		// 2) 地面草影：沿太阳投影偏移采样草簇（草高 × 1/tan 高度角），带阵风轻摆；
+		//    地面点 p + 太阳方向×影长 正是投下这影子的草的位置。
+		vec2 sh_sh = sun.xz;
+		sh_sh = dot(sh_sh, sh_sh) > 1e-6 ? normalize(sh_sh) : vec2(0.7, 0.7);
+		float sh_len = grass_shadow_proj * clamp(1.0 / max(sun.y, 0.22), 0.8, 3.6);
+		float sh_wind = sin(time * 1.15 + dot(v_wpos.xz, wind_dir) * 0.07);
+		vec2 sh_p = v_wpos.xz + sh_sh * sh_len + wind_dir * (sh_wind * 0.42);
+		// 草簇尺度（~1.2m / ~0.4m）：细碎成簇的斑点影，而不是大片阴云。
+		float sh_c1 = vnoise(sh_p * 0.83 + vec2(2.3, 5.1));
+		float sh_c2 = vnoise(sh_p * 2.35 + vec2(7.7, 1.9));
+		float sh_field = sh_c1 * 0.66 + sh_c2 * 0.34;
+		// 两阶色块 + 屏幕空间抖边（与草海/雾的量化风格一致）；草越密影越满。
+		float sh_dn = clamp(sh_dens * 1.6, 0.0, 1.0);
+		float sh_q1 = 0.53 + 0.15 * (1.0 - sh_dn);
+		float sh_q2 = sh_q1 + 0.14;
+		float sh_jit = (bayer4(FRAGCOORD.xy) - 0.5) * 0.06;
+		float sh_s1 = smoothstep(sh_q1 - 0.030 + sh_jit, sh_q1 + 0.030 + sh_jit, sh_field);
+		float sh_s2 = smoothstep(sh_q2 - 0.030 + sh_jit, sh_q2 + 0.030 + sh_jit, sh_field);
+		float sh_k = (0.60 * sh_s1 + 0.40 * sh_s2) * sh_gate;
+		if (sh_k > 0.002) {
+			// 暗部以冷暗为主、少量混入调色板 shadow 色（保色相，不发紫）。
+			vec3 sh_col = palette_color(biome, 0);
+			vec3 sh_tint = mix(col * 0.64, sh_col, 0.24);
+			col = mix(col, sh_tint, clamp(sh_k * grass_shadow_strength, 0.0, 1.0));
+		}
+		// 3) 近景接触阴影：草根周围地面按密度压暗一圈（细碎根影），让草「扎」在地上。
+		float sh_near = 1.0 - smoothstep(8.0, 26.0, dist);
+		if (sh_near > 0.001) {
+			float sh_root = smoothstep(0.38, 0.62, vnoise(v_wpos.xz * 1.55 + vec2(3.1, 8.7)));
+			float sh_contact = sh_near * smoothstep(0.04, 0.34, sh_dens) * (0.35 + 0.65 * sh_root);
+			col = mix(col, col * vec3(0.70, 0.77, 0.72),
+					clamp(sh_contact * grass_shadow_contact, 0.0, 1.0));
+		}
+	}
+
 
 	float gnoise = vnoise(v_wpos.xz / 32.0 + vec2(11.0, 7.0));
 	float glint = smoothstep(0.84, 0.92, ndl) * smoothstep(0.62, 0.74, gnoise);

@@ -43,6 +43,10 @@ uniform float dry_amount = 0.35;
 uniform float noise_scale = 0.09;        // 世界噪声频率（与地表共用同一 fbm）
 uniform float ao_strength : hint_range(0.0, 1.0) = 0.55;
 uniform float sss_strength = 0.45;       // 假透光（上半段）
+// S1 风格化草影：自身两阶丛影（世界低频斑块，随风缓慢漂移），零额外 pass。
+uniform float self_shadow_strength = 0.28; // 丛影最大压暗幅度
+uniform float self_shadow_scale = 0.21;    // 世界频率（1/m，约 5m 一簇）
+uniform float self_shadow_sway = 0.42;     // 随风漂移速度（米/秒 等价）
 uniform float fresnel_strength = 0.28;   // 边缘光（上半段，去塑料感）
 uniform float fresnel_power = 4.0;
 uniform vec3 rim_color : source_color = vec3(1.0, 0.86, 0.52);
@@ -364,6 +368,26 @@ void fragment() {
 
 	// 风越强大，草越显暗绿（L3 wind shadow，强化草浪的体积感）。
 	col *= 1.0 - 0.30 * smoothstep(0.10, 0.36, v_wind);
+
+	// ---- S1 草自身暗部：两阶丛影（世界低频）+ 叶层根部更暗，随风轻摆 ----
+	// 与地形色阶同口径：不连续渐变，两档色块 + 硬边，避免整片草海像一块平涂布。
+	float s1t = time_override >= 0.0 ? time_override : TIME;
+	vec2 sswd = wind_direction.xz;
+	if (dot(sswd, sswd) < 0.0001) {
+		sswd = vec2(1.0, 0.0);
+	}
+	sswd = normalize(sswd);
+	vec2 ssp = v_world * self_shadow_scale + sswd * (s1t * self_shadow_sway);
+	float sc1 = noise2(ssp + vec2(4.3, 8.1));
+	float sc2 = noise2(ssp * 2.15 - sswd * (s1t * self_shadow_sway * 1.4) + vec2(9.7, 1.3));
+	float sclump = sc1 * 0.66 + sc2 * 0.34;
+	float sc_l1 = smoothstep(0.47, 0.535, sclump);
+	float sc_l2 = smoothstep(0.66, 0.725, sclump);
+	float sdrop = (0.62 * sc_l1 + 0.38 * sc_l2) * self_shadow_strength;
+	// 根部/内叶比上梢更暗；风大时丛影略重（与地面草影同步摆动）。
+	sdrop *= mix(1.0, 0.62, smoothstep(0.35, 0.95, v_h));
+	sdrop *= 0.88 + 0.24 * smoothstep(0.15, 0.70, v_wind);
+	col *= 1.0 - sdrop;
 
 	ALBEDO = col;
 	METALLIC = 0.0;

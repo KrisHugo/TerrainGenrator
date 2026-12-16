@@ -1445,6 +1445,14 @@ func _apply_palette_params(mat: ShaderMaterial) -> void:
 	mat.set_shader_parameter("carpet_strength", float(ToonStyle.SHADER_PARAMS["grass_carpet_strength"]))
 	mat.set_shader_parameter("carpet_scale", float(ToonStyle.SHADER_PARAMS["grass_carpet_scale"]))
 	mat.set_shader_parameter("carpet_fade", float(ToonStyle.SHADER_PARAMS["grass_carpet_fade"]))
+	# S1 风格化草影：与覆盖场/草海同 seed、同覆盖阈值（数值在 ToonStyle 单点调参）。
+	var sp: Dictionary = ToonStyle.SHADER_PARAMS
+	mat.set_shader_parameter("map_seed", seed)
+	mat.set_shader_parameter("cover_bias", float(sp.get("grass_field_cover_bias", 0.28)))
+	mat.set_shader_parameter("cover_width", float(sp.get("grass_field_cover_width", 0.16)))
+	mat.set_shader_parameter("grass_shadow_strength", float(sp.get("grass_shadow_strength", 0.48)))
+	mat.set_shader_parameter("grass_shadow_contact", float(sp.get("grass_shadow_contact", 0.20)))
+	mat.set_shader_parameter("grass_shadow_proj", float(sp.get("grass_shadow_proj", 1.5)))
 
 
 ## 每环的 LOD 衰减：近环保留全部刻面/抖动，远环逐渐收敛避免噪点闪烁。
