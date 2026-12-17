@@ -232,8 +232,12 @@ static func sample(elevation: float, phase: float = -1.0) -> Dictionary:
 	out["star_rot"] = sky_rot
 	out["halo"] = ramp_float(HALO, e)
 	out["haze"] = ramp_float(HAZE, e)
-	out["haze_color"] = _mix3(td["sky_low"], tk["sky_low"], tn["sky_low"],
-			wd, wdusk, wn).lerp(out["sun_color"], 0.35)
+	var sky_low_mix: Color = _mix3(td["sky_low"], tk["sky_low"], tn["sky_low"],
+			wd, wdusk, wn)
+	out["haze_color"] = sky_low_mix.lerp(out["sun_color"], 0.35)
+	# 空间着色器雾色 = 天空地平线实际颜色（sky_low 与贴地雾带按 haze 混合），
+	# 远景地形/水面/草在 fog_far 处正好融进地平线，不再出现蓝灰/暖白的硬边。
+	out["fog"] = _mix_srgb(sky_low_mix, out["haze_color"], clampf(float(out["haze"]), 0.0, 1.0))
 	out["rim_dir"] = light_dir
 	out["rim_energy"] = ramp_float(RIM_ENERGY, e)
 	out["horizon_curve"] = ramp_float(HORIZON_CURVE, e)
@@ -253,6 +257,15 @@ static func sample(elevation: float, phase: float = -1.0) -> Dictionary:
 	out["cloud_rim"] = out["sun_color"].lerp(MOON_COLOR, moon_k * 0.55)
 	out["cloud_rim_energy"] = clampf(float(out["rim_energy"]) * 1.6, 0.0, 1.0)
 	return out
+
+
+static func _mix_srgb(a: Color, b: Color, t: float) -> Color:
+	var k: float = clampf(t, 0.0, 1.0)
+	return Color(
+		pow(pow(maxf(a.r, 0.0), 2.2) * (1.0 - k) + pow(maxf(b.r, 0.0), 2.2) * k, 1.0 / 2.2),
+		pow(pow(maxf(a.g, 0.0), 2.2) * (1.0 - k) + pow(maxf(b.g, 0.0), 2.2) * k, 1.0 / 2.2),
+		pow(pow(maxf(a.b, 0.0), 2.2) * (1.0 - k) + pow(maxf(b.b, 0.0), 2.2) * k, 1.0 / 2.2),
+		1.0)
 
 
 static func _mix3(a, b, c, wa: float, wb: float, wc: float):

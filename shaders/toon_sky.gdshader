@@ -1,4 +1,5 @@
 shader_type sky;
+#include "res://shaders/toon_common.gdshaderinc"
 
 // ---------------------------------------------------------------------------
 // 赛璐璐天空（移植自 tennis/sky_look.gdshader）。
@@ -53,14 +54,8 @@ uniform float sky_time = 0.0;
 // ---------------------------------------------------------------------------
 uniform float cloud_on : hint_range(0.0, 1.0) = 1.0;
 uniform float cloud_steps : hint_range(0.0, 32.0) = 16.0;
-uniform float cloud_base = 1600.0;        // 云底海拔（米）
-uniform float cloud_top = 3000.0;         // 云顶海拔（米）
-uniform float cloud_cluster : hint_range(0.0, 1.0) = 0.40;  // 云团聚簇门限
-uniform float cloud_cluster_scale = 0.00070;                // 聚簇尺度倒数（≈1.4km）
 uniform float cloud_max_dist = 9000.0;    // 最远采样距离（米）
-uniform float cloud_coverage : hint_range(0.0, 1.0) = 0.45;
 uniform float cloud_density : hint_range(0.0002, 0.02) = 0.0040;
-uniform float cloud_scale = 0.0014;       // 一朵云的水平尺度倒数（≈700m）
 uniform vec3 cloud_light : source_color = vec3(0.98, 0.96, 0.90);
 uniform vec3 cloud_shadow : source_color = vec3(0.55, 0.60, 0.72);
 uniform vec3 cloud_haze : source_color = vec3(0.90, 0.88, 0.88);
@@ -68,10 +63,7 @@ uniform vec3 cloud_rim : source_color = vec3(1.0, 0.96, 0.88);
 uniform float cloud_rim_energy : hint_range(0.0, 1.0) = 0.5;
 uniform vec3 rim_dir = vec3(-0.84, 0.32, -0.44);
 uniform vec3 cam_pos = vec3(0.0, 2.0, 0.0);   // 由 Main 每帧灌入（天空无相机矩阵）
-uniform vec2 wind_dir = vec2(1.0, 0.0);
-uniform float wind_speed = 1.0;
 uniform float cloud_speed = 0.025;
-uniform float time = 0.0;
 
 // 在显示空间（sRGB）插值，而不是线性空间：
 // 线性插值在"亮暖色 + 暗冷色"之间会把色相吃掉（黄昏天顶被洗成粉灰）。
@@ -81,7 +73,7 @@ vec3 mix_srgb(vec3 a, vec3 b, float t) {
 	return to_lin(mix(to_srgb(a), to_srgb(b), clamp(t, 0.0, 1.0)));
 }
 
-float hash21(vec2 p) {
+float star_hash(vec2 p) {
 	p = fract(p * vec2(123.34, 456.21));
 	p += dot(p, p + 45.32);
 	return fract(p.x * p.y);
@@ -97,51 +89,8 @@ float cel(float v, float n, float s) {
 // ---------------------------------------------------------------------------
 // 体积云
 // ---------------------------------------------------------------------------
-float hash31(vec3 p) {
-	p = fract(p * 0.1031);
-	p += dot(p, p.yzx + 33.33);
-	return fract((p.x + p.y) * p.z);
-}
-
-float noise3(vec3 p) {
-	vec3 i = floor(p);
-	vec3 f = fract(p);
-	vec3 u = f * f * (3.0 - 2.0 * f);
-	return mix(
-		mix(mix(hash31(i), hash31(i + vec3(1.0, 0.0, 0.0)), u.x),
-			mix(hash31(i + vec3(0.0, 1.0, 0.0)), hash31(i + vec3(1.0, 1.0, 0.0)), u.x), u.y),
-		mix(mix(hash31(i + vec3(0.0, 0.0, 1.0)), hash31(i + vec3(1.0, 0.0, 1.0)), u.x),
-			mix(hash31(i + vec3(0.0, 1.0, 1.0)), hash31(i + vec3(1.0, 1.0, 1.0)), u.x), u.y),
-		u.z);
-}
-
-// 两层噪声 + 高度塑形就够。这里不能上 fbm 的软雾：软过渡会让每根视线都积出
-// 半透明灰纱，边缘没有「云」的轮廓，只剩一团雾。
-float cloud_density_at(vec3 p) {
-	float span = max(cloud_top - cloud_base, 1.0);
-	float h = clamp((p.y - cloud_base) / span, 0.0, 1.0);
-	// 云底平、云顶一团一团。顶边必须在 slab 上界**之前**淡到 0，
-	// 否则从上方看会看到云被水平切掉的一刀平边。
-	float shape = smoothstep(0.0, 0.10, h) * (1.0 - smoothstep(0.62, 0.97, h));
-	vec2 drift = wind_dir * (time * (6.0 + wind_speed * 4.0));
-	vec3 q = vec3((p.x + drift.x) * cloud_scale,
-			p.y * cloud_scale * 0.95,
-			(p.z + drift.y) * cloud_scale);
-	float n = noise3(q) * 0.66 + noise3(q * 2.7 + vec3(11.0, 3.0, 7.0)) * 0.34;
-	// 阈值必须明显高于噪声均值（0.5），云隙才是真空隙而不是半透明灰纱。
-	// 0.70~0.40 的直达映射让 coverage 0~1 对应「无云 → 阴天」的整段手感，
-	// 用 sqrt 压缩会把它全挤到均值附近，于是怎么调都是一块灰顶。
-	float cov = clamp(cloud_coverage, 0.0, 1.0);
-	float th = mix(0.70, 0.40, cov);
-	float dens = smoothstep(th - 0.020, th + 0.020, n);
-	// 聚簇：一层 8km 级的低频遮罩决定「今天这片天空哪里有云团」。
-	// 没有它，无限延伸的云板用任何覆盖率都会读成一整块阴天天花板。
-	vec2 cd = drift * 0.6;
-	float cl = noise3(vec3((p.x + cd.x) * cloud_cluster_scale, 3.7,
-			(p.z + cd.y) * cloud_cluster_scale));
-	dens *= smoothstep(cloud_cluster - 0.10, cloud_cluster + 0.10, cl);
-	return dens * shape;
-}
+// 体积云密度统一走 toon_common.gdshaderinc 的 toon_cloud_density_at(p, time)，
+// 与地面/海面/草/树石的云影函数同源，云影才会落在真实云团下面。
 
 // 返回不透明度，颜色写进 col。
 float cloud_march(vec3 d, out vec3 col) {
@@ -167,7 +116,7 @@ float cloud_march(vec3 d, out vec3 col) {
 	float steps = max(cloud_steps, 1.0);
 	float dt = (t_far - t_near) / steps;
 	// 抖动起点：否则每层采样都落在同一高度，云的边缘会浮出台阶状横纹。
-	float jit = hash31(vec3(d * 512.0));
+	float jit = toon_hash31(vec3(d * 512.0));
 	float trans = 1.0;
 	float acc = 0.0;
 	float acc_h = 0.0;
@@ -175,7 +124,7 @@ float cloud_march(vec3 d, out vec3 col) {
 		if (float(i) >= steps || trans < 0.04)
 			break;
 		vec3 p = cam_pos + d * (t_near + (float(i) + jit) * dt);
-		float dens = cloud_density_at(p);
+		float dens = toon_cloud_density_at(p, time);
 		if (dens <= 0.002)
 			continue;
 		float hh = clamp((p.y - cloud_base) / span, 0.0, 1.0);
@@ -194,7 +143,7 @@ float cloud_march(vec3 d, out vec3 col) {
 	float h_avg = acc_h / max(acc, 0.001);
 	// 高度三档色。整块云只取一档，色阶边界才是一条干净的线；再叠一点低频
 	// 抖动 —— 否则同一片云堤上每朵云都同色，读成一块灰盖。
-	float tone = noise3(vec3(d.xz * 2.4, d.y * 1.6) + vec3(31.0, 17.0, 7.0)) - 0.5;
+	float tone = toon_noise3(vec3(d.xz * 2.4, d.y * 1.6) + vec3(31.0, 17.0, 7.0)) - 0.5;
 	float tier = floor(clamp(h_avg + tone * 0.18 + 0.10, 0.0, 0.999) * 3.0) / 2.0;
 	vec3 c = mix_srgb(cloud_shadow, cloud_light, tier);
 	// 便宜的自阴影：不透明度越高 = 视线穿得越深 = 越暗。这一条把「一团体积」
@@ -269,7 +218,7 @@ void sky() {
 		float sr = sin(star_rot);
 		vec2 sky_xz = vec2(d.x * cr - d.z * sr, d.x * sr + d.z * cr);
 		vec2 g2 = sky_xz / max(0.20, y + 0.30);
-		float n = hash21(floor(g2 * 220.0));
+		float n = star_hash(floor(g2 * 220.0));
 		float tw = 0.75 + 0.25 * sin(sky_time * 2.0 + n * 30.0);
 		float s = step(0.9972, n) * tw;
 		col += vec3(0.82, 0.88, 1.0) * s * stars * smoothstep(0.0, 0.30, y);

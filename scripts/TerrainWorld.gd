@@ -79,7 +79,15 @@ var _decor_root: Node3D
 var _decor_mats: Dictionary = {}
 var _decor_hull_mats: Dictionary = {}
 var _decor_meshes: Dictionary = {}
-var _decor_mms: Dictionary = {}      # kind -> 持久 MultiMesh（不随 recentre 重建节点）
+var _decor_mms: Dictionary = {}      # kind -> 当前激活 MultiMesh（向后兼容工具读取）
+var _decor_buffers: Dictionary = {}  # kind -> [buf0, buf1]：双缓冲（旧画面保留到新批次上传完再切换）
+var _decor_active_buf: int = 0
+var _decor_uploading: bool = false
+var _decor_center_committed: Vector2 = Vector2(NAN, NAN)
+var _decor_req_center: Vector2 = Vector2(NAN, NAN)
+var _decor_sig: String = ""
+var _decor_force_pending: bool = false
+const DECOR_REBUILD_DIST: float = 45.0
 var _last_cam_pos: Vector3 = Vector3.ZERO   # 供重建时写入装饰 shader 的距离淡出
 var _last_decor_count: int = 0
 ## P7：装饰避让同步重建卡顿。后台线程采样/排布，主线程按预算上传实例。
@@ -123,6 +131,7 @@ var lod_mode: int = 0
 var _ring_epoch: int = 0  # 档位代号；后台任务带此代号，过期直接丢弃
 var _retired_nodes: Array = []  # 换档时暂留的旧环，等新批次全部就绪再退场
 var _pending_mode: int = -1  # 换档请求：等当前批次完全稳定后再执行，避免连续重建
+var _force_recentre: bool = false  # 强制整批换中心（出生/R 键），等当前批次结束后执行
 
 ## 离地高度换档阈值随挡位几何缩放（带滞回），避免阈值附近反复重建整批环。
 var alt_enter_mid: float = 1200.0
@@ -344,14 +353,22 @@ func _apply_water_theme(mat: ShaderMaterial) -> void:
 	if mat == null:
 		return
 	var t: Dictionary = ToonStyle.theme(_theme)
-	mat.set_shader_parameter("water_shallow", t["water_shallow"])
-	mat.set_shader_parameter("water_mid", t["water_mid"])
-	mat.set_shader_parameter("water_deep", t["water_deep"])
+	# 水体深度色带直接取主题调色板的 ocean 三阶（暗/中/亮）：与地形/草地/云/
+	# 昼夜色板严格同源，黄昏自然呈暖橙紫、夜晚冷蓝，不再是一套孤立水色。
+	var pal_deep: Color = ToonStyle.palette_color(_theme, 0, 0)
+	var pal_mid: Color = ToonStyle.palette_color(_theme, 0, 1)
+	var pal_shallow: Color = ToonStyle.palette_color(_theme, 0, 2)
+	mat.set_shader_parameter("water_shallow", Vector3(pal_shallow.r, pal_shallow.g, pal_shallow.b))
+	mat.set_shader_parameter("water_mid", Vector3(pal_mid.r, pal_mid.g, pal_mid.b))
+	mat.set_shader_parameter("water_deep", Vector3(pal_deep.r, pal_deep.g, pal_deep.b))
 	mat.set_shader_parameter("foam_col", t["foam"])
 	mat.set_shader_parameter("glitter_col", t["glitter"])
-	# 掠射角天空反射色用天顶中段（sky_mid，仍是蓝调）：用 sky_low（地平线暖白）会把远海洗成一片灰白。
-	mat.set_shader_parameter("sky_col", t["sky_mid"])
-	# P0-1：雾色/雾距走统一入口，不再硬编码 900→900000（等于无雾）
+	# 掠射角天空反射：中天与地平线霭色的混合，水色与天空/雾同色温。
+	var sky_ref: Color = (t["sky_mid"] as Color).lerp(t["fog"] as Color, 0.25)
+	mat.set_shader_parameter("sky_col", Vector3(sky_ref.r, sky_ref.g, sky_ref.b))
+	# 统一受光链路：水面与地形/草/树石共用同色板、光向、雾色与雾距。
+	mat.set_shader_parameter("palette_tex", _palette_tex)
+	mat.set_shader_parameter("sun_dir", t["sun_dir"])
 	ToonStyle.apply_fog(mat, _theme)
 
 
@@ -631,30 +648,43 @@ func _setup_decor() -> void:
 	# 石=不规则多面体块，不再是"圆锥+球"那种谁也认不出的剪影。
 	_decor_meshes["tree"] = _make_tree_mesh()
 	_decor_meshes["rock"] = _make_rock_mesh()
-	# 持久 MultiMesh：recentre 只换实例数据，不销毁/重建节点（杜绝主线程卡顿）。
+	# 持久双缓冲 MultiMesh：recentre/滑格时后台重排到备用缓冲，上传完一次性切换；
+	# 旧缓冲在切换前保持可见，树石不再随移动/上传逐帧消失或闪烁。
+	_decor_buffers.clear()
+	_decor_active_buf = 0
+	_decor_uploading = false
 	for kind: String in ["grass", "rock", "tree"]:
 		var caps: Dictionary = {"grass": 9000, "rock": 7000, "tree": 7000}
-		var mm: MultiMesh = MultiMesh.new()
-		mm.transform_format = MultiMesh.TRANSFORM_3D
-		mm.use_custom_data = true
-		mm.mesh = _decor_meshes[kind] as Mesh
-		mm.instance_count = int(caps[kind])
-		mm.visible_instance_count = 0
-		_decor_mms[kind] = mm
-		var mi: MultiMeshInstance3D = MultiMeshInstance3D.new()
-		mi.name = kind.capitalize()
-		mi.multimesh = mm
-		mi.material_override = _decor_mats[kind] as Material
-		# S3：树/石投真实方向光阴影（落到地形/草海），稀疏草仍由 S1 风格化草影负责。
-		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if kind != "grass" \
-				else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		_decor_root.add_child(mi)
-		var hull: MultiMeshInstance3D = MultiMeshInstance3D.new()
-		hull.name = kind.capitalize() + "Outline"
-		hull.multimesh = mm
-		hull.material_override = _decor_hull_mats[kind] as Material
-		hull.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		_decor_root.add_child(hull)
+		var slots: Array = []
+		for bi in range(2):
+			var mm: MultiMesh = MultiMesh.new()
+			mm.transform_format = MultiMesh.TRANSFORM_3D
+			mm.use_custom_data = true
+			mm.mesh = _decor_meshes[kind] as Mesh
+			mm.instance_count = int(caps[kind])
+			mm.visible_instance_count = 0
+			var suffix: String = "" if bi == 0 else "_Alt"
+			var mi: MultiMeshInstance3D = MultiMeshInstance3D.new()
+			mi.name = kind.capitalize() + suffix
+			mi.multimesh = mm
+			mi.material_override = _decor_mats[kind] as Material
+			# S3：树/石投真实方向光阴影（落到地形/草海），稀疏草不投影。
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if kind != "grass" \
+					else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			_decor_root.add_child(mi)
+			var hull: MultiMeshInstance3D = MultiMeshInstance3D.new()
+			hull.name = kind.capitalize() + suffix + "Outline"
+			hull.multimesh = mm
+			hull.material_override = _decor_hull_mats[kind] as Material
+			hull.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			_decor_root.add_child(hull)
+			mi.visible = bi == 0
+			hull.visible = bi == 0
+			mi.set_meta("decor_buf", bi)
+			hull.set_meta("decor_buf", bi)
+			slots.append({"mm": mm, "body": mi, "hull": hull})
+		_decor_buffers[kind] = slots
+		_decor_mms[kind] = (slots[0] as Dictionary)["mm"]
 	_setup_grass_field()
 	_apply_decor_theme()
 
@@ -837,29 +867,30 @@ func _make_grass_tuft_mesh() -> ArrayMesh:
 func _apply_decor_theme() -> void:
 	var ids: Dictionary = {"grass": 1, "rock": 5, "tree": 2}
 	var pal: Dictionary = ToonStyle.theme(_theme)
+	var gc: Dictionary = ToonStyle.grass_colors(_theme)
+	var g_root: Color = gc["root"]
+	var g_tip: Color = gc["tip"]
+	var g_dry: Color = gc["dry"]
+	var g_sh: Color = gc["shadow"]
+	var light_dir: Vector3 = pal.get("sun_dir", Vector3.DOWN)
 	for kind: String in ids:
 		var bi: int = int(ids[kind])
 		var is_grass: bool = kind == "grass"
 		var mat: ShaderMaterial = _decor_mats.get(kind) as ShaderMaterial
 		if mat != null:
+			ToonStyle.apply_params(mat)
+			mat.set_shader_parameter("palette_tex", _palette_tex)
+			mat.set_shader_parameter("biome_id", float(bi))
+			# 兼容旧字段（树/石仍以调色板为准；草走统一草色组）
 			mat.set_shader_parameter("lit_color", ToonStyle.palette_color(_theme, bi, 2))
-			# 草的叶片暗部用同色板中间绿（不是冷紫蓝 shadow），否则整片草变黑刺；
-			# 冷紫蓝只用于根部接地 AO（见 shader 的 ao 混合），保持三阶 LUT 一致性。
-			mat.set_shader_parameter("shadow_color", ToonStyle.palette_color(_theme, bi, 1) if is_grass else ToonStyle.palette_color(_theme, bi, 0))
+			mat.set_shader_parameter("shadow_color", ToonStyle.palette_color(_theme, bi, 0))
 			mat.set_shader_parameter("ao_color", ToonStyle.palette_color(_theme, bi, 0))
-			# A4 双色板：草用 forest(2)+desert(3) 的亮/尖色插出斑驳双色；其余类同色板。
-			if is_grass:
-				# 草尖用赭黄(desert 亮部)做主色、叶根用森林绿，与地面草绿形成明度/色相差，
-				# 否则草与地面同色变成隐形。alt 色板提供第二档斑驳。
-				mat.set_shader_parameter("lit_color", ToonStyle.palette_color(_theme, 2, 1))
-				mat.set_shader_parameter("tip_color", ToonStyle.palette_color(_theme, 3, 2))
-				mat.set_shader_parameter("alt_lit", ToonStyle.palette_color(_theme, 1, 2))
-				mat.set_shader_parameter("alt_tip", ToonStyle.palette_color(_theme, 2, 2))
-			else:
-				mat.set_shader_parameter("tip_color", ToonStyle.palette_color(_theme, bi, 2))
-				mat.set_shader_parameter("alt_lit", ToonStyle.palette_color(_theme, bi, 1))
-				mat.set_shader_parameter("alt_tip", ToonStyle.palette_color(_theme, bi, 2))
-			mat.set_shader_parameter("sun_dir", pal["sun_dir"])
+			mat.set_shader_parameter("root_color", Vector3(g_root.r, g_root.g, g_root.b))
+			mat.set_shader_parameter("tip_color", Vector3(g_tip.r, g_tip.g, g_tip.b))
+			mat.set_shader_parameter("dry_color", Vector3(g_dry.r, g_dry.g, g_dry.b))
+			mat.set_shader_parameter("grass_shadow_pal", Vector3(g_sh.r, g_sh.g, g_sh.b))
+			mat.set_shader_parameter("map_seed", seed)
+			mat.set_shader_parameter("sun_dir", light_dir)
 			mat.set_shader_parameter("sway", 0.16 * ToonStyle.WIND_STRENGTH if is_grass else 0.0)
 			mat.set_shader_parameter("wind_dir", Vector2(ToonStyle.WIND_DIR.x, ToonStyle.WIND_DIR.y))
 			mat.set_shader_parameter("is_grass", 1.0 if is_grass else 0.0)
@@ -868,10 +899,11 @@ func _apply_decor_theme() -> void:
 			mat.set_shader_parameter("fade_mid", float(ToonStyle.SHADER_PARAMS["grass_fade_mid"]))
 			mat.set_shader_parameter("fade_far", float(ToonStyle.SHADER_PARAMS["grass_fade_far"]))
 			mat.set_shader_parameter("alpha_edge", float(ToonStyle.SHADER_PARAMS["grass_alpha_edge"]))
-			ToonStyle.apply_fog(mat, _theme)  # P0-1：树石/稀疏草雾色随主题
+			ToonStyle.apply_fog(mat, _theme)
 			mat.set_shader_parameter("debug_view", _debug_view)
 		var hull: ShaderMaterial = _decor_hull_mats.get(kind) as ShaderMaterial
 		if hull != null:
+			ToonStyle.apply_params(hull)
 			hull.set_shader_parameter("sway", 0.16 * ToonStyle.WIND_STRENGTH if is_grass else 0.0)
 			hull.set_shader_parameter("wind_dir", Vector2(ToonStyle.WIND_DIR.x, ToonStyle.WIND_DIR.y))
 			hull.set_shader_parameter("is_grass", 1.0 if is_grass else 0.0)
@@ -879,18 +911,19 @@ func _apply_decor_theme() -> void:
 			hull.set_shader_parameter("fade_near", float(ToonStyle.SHADER_PARAMS["grass_fade_near"]))
 			hull.set_shader_parameter("fade_mid", float(ToonStyle.SHADER_PARAMS["grass_fade_mid"]))
 			hull.set_shader_parameter("fade_far", float(ToonStyle.SHADER_PARAMS["grass_fade_far"]))
-			ToonStyle.apply_fog(hull, _theme)  # P0-1：外壳雾色跟随本体
+			ToonStyle.apply_fog(hull, _theme)
 	var fm: ShaderMaterial = _grass_field_mat
 	if fm != null:
-		# 连片草地用草地群系自己的三阶色板；暗部仍留冷紫蓝，只压根部 AO。
-		fm.set_shader_parameter("root_color", ToonStyle.palette_color(_theme, 1, 1))
-		fm.set_shader_parameter("tip_color", ToonStyle.palette_color(_theme, 1, 2))
-		fm.set_shader_parameter("alt_root", ToonStyle.palette_color(_theme, 2, 1))
-		fm.set_shader_parameter("alt_tip", ToonStyle.palette_color(_theme, 1, 2))
-		# 叶面暗部用草地中间调压暗，不用冷紫蓝；否则背光叶变成紫色碎渣。
-		fm.set_shader_parameter("shadow_color", ToonStyle.palette_color(_theme, 1, 1) * 0.72)
+		ToonStyle.apply_params(fm)
+		fm.set_shader_parameter("root_color", Vector3(g_root.r, g_root.g, g_root.b))
+		fm.set_shader_parameter("tip_color", Vector3(g_tip.r, g_tip.g, g_tip.b))
+		fm.set_shader_parameter("dry_color", Vector3(g_dry.r, g_dry.g, g_dry.b))
+		fm.set_shader_parameter("alt_root", Vector3(g_root.r, g_root.g, g_root.b))
+		fm.set_shader_parameter("alt_tip", Vector3(g_tip.r, g_tip.g, g_tip.b))
+		fm.set_shader_parameter("shadow_color", Vector3(g_sh.r, g_sh.g, g_sh.b))
+		fm.set_shader_parameter("grass_shadow_pal", Vector3(g_sh.r, g_sh.g, g_sh.b))
 		fm.set_shader_parameter("ao_color", ToonStyle.palette_color(_theme, 1, 0))
-		fm.set_shader_parameter("sun_dir", pal["sun_dir"])
+		fm.set_shader_parameter("sun_dir", light_dir)
 		fm.set_shader_parameter("wind_dir", Vector2(ToonStyle.WIND_DIR.x, ToonStyle.WIND_DIR.y))
 		fm.set_shader_parameter("sway", float(ToonStyle.SHADER_PARAMS["grass_field_sway"]) * ToonStyle.WIND_STRENGTH)
 		fm.set_shader_parameter("gust", float(ToonStyle.SHADER_PARAMS["grass_field_gust"]))
@@ -898,10 +931,11 @@ func _apply_decor_theme() -> void:
 		fm.set_shader_parameter("fade_mid", float(ToonStyle.SHADER_PARAMS["grass_field_fade_mid"]))
 		fm.set_shader_parameter("fade_far", float(ToonStyle.SHADER_PARAMS["grass_field_fade_far"]))
 		fm.set_shader_parameter("blade_count", float(ToonStyle.SHADER_PARAMS["grass_field_blades"]))
-		ToonStyle.apply_fog(fm, _theme)  # P0-1：连片草场雾色随主题
+		fm.set_shader_parameter("grass_field_height", float(ToonStyle.SHADER_PARAMS["grass_field_height"]))
+		fm.set_shader_parameter("map_seed", seed)
+		ToonStyle.apply_fog(fm, _theme)
 		fm.set_shader_parameter("debug_view", _debug_view)
 		_apply_hurricane_params(fm)
-
 
 ## A3 装饰密度场：世界坐标连续噪声决定"连片岛屿"，叠加坡度衰减与离水衰减。
 ## 同 center 重建两次结果完全一致（噪声是纯世界坐标函数，不依赖格索引/实例顺序）。
@@ -919,9 +953,27 @@ func _decor_density(wx: float, wz: float) -> float:
 ## P7：采样/排布搬到工作线程，主线程只按预算上传实例 —— recentre 不再卡玩家。
 ## 树/石不再被草地"岛屿阈值"限制： anywhere 都有可能长（近景也能看到），
 ## 只要坡度/离水条件通过；这样不会"永远只在远处有一圈奇怪剪影"。
-func _rebuild_decor(cx: float, cz: float) -> void:
+func _rebuild_decor(cx: float, cz: float, force: bool = false) -> void:
 	if _decor_root == null or _decor_mms.is_empty():
 		return
+	# 装饰窗口半径 720m；玩家移动不足 45m 不重排；同 seed/预设/vex/外部草状态才复用。
+	var sig: String = "%d|%s|%.3f|%d|%.3f" % [seed, preset, vertical_exaggeration,
+			int(external_grass_active),
+			float(ToonStyle.SHADER_PARAMS.get("grass_density", 1.0))]
+	var moved: float = Vector2(cx, cz).distance_to(_decor_center_committed)
+	if not force and sig == _decor_sig and not is_nan(_decor_center_committed.x) \
+			and moved < DECOR_REBUILD_DIST:
+		return
+	# 旧任务仍在飞 / 备用缓冲仍在上传：不抢先；等它结束后的下一帧再按最新中心重排。
+	if force:
+		_decor_force_pending = true
+	if _decor_busy:
+		if _decor_task >= 0 and WorkerThreadPool.is_task_completed(_decor_task):
+			_poll_decor_result()
+		if _decor_busy:
+			return
+	_decor_force_pending = false
+	_decor_sig = sig
 	# 把 _depth_rings 做快照，工作线程只读快照，避免与主线程 _apply_ring 写竞争。
 	var rings_snapshot: Dictionary = {}
 	for idx: int in [0, 1]:
@@ -932,6 +984,17 @@ func _rebuild_decor(cx: float, cz: float) -> void:
 				"half": float(src["half"]), "n": int(src["n"]),
 				"h": (src["h"] as PackedFloat32Array).duplicate(),
 			}
+	if rings_snapshot.size() < 2:
+		# 地形高度环尚未应用到该中心：不能用空快照排布（会把树石全剔成 0），
+		# 等下一帧 / 批次应用后再触发。
+		_decor_sig = ""
+		return
+	# 快照中心必须与本次排布中心一致：高速飞行/传送时中心先提交、高度环稍后才应用，
+	# 用旧中心的环快照采样新中心会把整片树石判成 NAN（装饰全空）。
+	var r0c: Vector2 = Vector2(float(rings_snapshot[0]["cx"]), float(rings_snapshot[0]["cz"]))
+	if r0c.distance_to(Vector2(cx, cz)) > center_snap * 0.5:
+		_decor_sig = ""
+		return
 	var payload: Dictionary = {
 		"cx": cx, "cz": cz,
 		"rings": rings_snapshot, "sea": sea, "seed": seed,
@@ -1012,13 +1075,15 @@ func _decor_build_thread(payload: Dictionary) -> void:
 					count = 1 if r_kind < 0.965 else 2
 			# 近景贴脸留空：草 24m，树/石 13m（原来是全类 24m，导致近处一棵树都没有）。
 			# P0-2：外部草海启用时，补位草从 88m 起（草海 0~104m），避免两者在近景重叠。
-			var clear_m: float = 88.0 if ext_far_grass else (24.0 if kind == "grass" else 13.0)
+			# 树/石不再做近景留空（旧 13m 留空会让玩家走近的树石在 recentre 后凭空消失）；
+			# 只有稀疏补位草保留外部草海外缘 88m 的起始带。
+			var clear_m: float = (88.0 if ext_far_grass else 24.0) if kind == "grass" else 0.0
 			for n in range(count):
 				var jx: float = TerrainKernel.hash2(i * 7 + n * 131 + 17, j * 3 - n * 59 + 41, seed_v + 33) - 0.5
 				var jz: float = TerrainKernel.hash2(i * 3 - n * 71 + 91, j * 7 + n * 103 + 13, seed_v + 34) - 0.5
 				var px: float = wx + jx * step_m * 0.85
 				var pz: float = wz + jz * step_m * 0.85
-				if absf(px - cx) < clear_m and absf(pz - cz) < clear_m:
+				if clear_m > 0.0 and absf(px - cx) < clear_m and absf(pz - cz) < clear_m:
 					continue
 				# 88m 是方形留空的半宽，斜向会略近；再用欧氏距离兜底，确保补位草起于草海外缘。
 				if ext_far_grass and Vector2(px - cx, pz - cz).length() < 88.0:
@@ -1040,7 +1105,8 @@ func _decor_build_thread(payload: Dictionary) -> void:
 				var wproj: float = px * ToonStyle.WIND_DIR.x + pz * ToonStyle.WIND_DIR.y
 				var phase: float = fmod(whash * TAU + wproj * ToonStyle.WIND_WAVENUM, TAU)
 				var amp: float = 0.85 + r2 * 0.30
-				(lists[kind] as Array).append([basis, pos, phase, amp, px - cx, pz - cz])
+				# custom.ba 存绝对世界 XZ：实例颜色/风相位/雾/云影不随中心变化。
+				(lists[kind] as Array).append([basis, pos, phase, amp, px, pz])
 	# 打包成 float，主线程按预算写入 MultiMesh。
 	var packed: Dictionary = {}
 	var counts: Dictionary = {}
@@ -1064,53 +1130,65 @@ func _decor_build_thread(payload: Dictionary) -> void:
 	payload["result"] = {"packed": packed, "counts": counts, "cx": cx, "cz": cz}
 
 
-## 主线程：任务完成后原子切换（先隐藏，再分帧补实例），绝不一次上传几千株。
+## 主线程：工作线程完成 → 把新实例写进「备用缓冲」，上传时旧缓冲继续显示。
 func _poll_decor_result() -> void:
 	if not _decor_busy or _decor_task < 0:
 		return
 	if not WorkerThreadPool.is_task_completed(_decor_task):
 		return
 	WorkerThreadPool.wait_for_task_completion(_decor_task)
-	# 收完就把 id 置掉：退出时 _wait_owned_tasks() 只 wait「还没 wait 过」的任务，
-	# 重复 wait 同一个 id 会报 Invalid task ID。
 	_decor_task = -1
-	_decor_busy = false
 	var p: Dictionary = _decor_payload
 	var res: Dictionary = p.get("result", {})
 	if res.is_empty():
+		_decor_busy = false
 		return
 	var cx: float = float(res["cx"])
 	var cz: float = float(res["cz"])
+	# custom.ba 已是绝对世界坐标，decor_center 固定 0（兼容旧字段仍写 0）。
 	for kind: String in ["grass", "rock", "tree"]:
 		var mat: ShaderMaterial = _decor_mats.get(kind) as ShaderMaterial
 		var hull: ShaderMaterial = _decor_hull_mats.get(kind) as ShaderMaterial
 		if mat != null:
-			mat.set_shader_parameter("decor_center", Vector2(cx, cz))
+			mat.set_shader_parameter("decor_center", Vector2.ZERO)
 			mat.set_shader_parameter("cam_pos", _last_cam_pos)
 		if hull != null:
-			hull.set_shader_parameter("decor_center", Vector2(cx, cz))
+			hull.set_shader_parameter("decor_center", Vector2.ZERO)
 			hull.set_shader_parameter("cam_pos", _last_cam_pos)
-		var mm: MultiMesh = _decor_mms.get(kind) as MultiMesh
-		if mm != null:
-			mm.visible_instance_count = 0
+		var slots: Array = _decor_buffers.get(kind, [])
+		if slots.size() == 2:
+			var inact: Dictionary = slots[1 - _decor_active_buf]
+			var imm: MultiMesh = inact["mm"]
+			imm.visible_instance_count = 0
+			(inact["body"] as MultiMeshInstance3D).visible = false
+			(inact["hull"] as MultiMeshInstance3D).visible = false
 		_decor_upload_i[kind] = 0
 	_decor_lists = res["packed"]
+	_decor_req_center = Vector2(cx, cz)
 	_last_decor_count = 0
 	for kind: String in (res["counts"] as Dictionary):
 		_last_decor_count += int((res["counts"] as Dictionary)[kind])
+	_decor_uploading = true
+	_decor_busy = true
 
 
+## 主线程：按时间预算把 packed 列表写进备用 MultiMesh；全部写完后一次性切换，
+## 旧缓冲在切换前一直可见 —— 树/石不会在 recentre 期间分批消失/闪烁。
 func _apply_decor_budget(budget_us: int) -> void:
-	if _decor_lists.is_empty():
+	if not _decor_uploading or _decor_lists.is_empty():
 		return
 	var t0: int = Time.get_ticks_usec()
+	var inactive: int = 1 - _decor_active_buf
+	var all_done: bool = true
 	for kind: String in ["grass", "rock", "tree"]:
-		var mm: MultiMesh = _decor_mms.get(kind) as MultiMesh
-		var buf: PackedFloat32Array = _decor_lists.get(kind, PackedFloat32Array()) as PackedFloat32Array
-		if mm == null or buf.is_empty():
+		var slots: Array = _decor_buffers.get(kind, [])
+		if slots.size() != 2:
 			continue
-		var k: int = int(_decor_upload_i.get(kind, 0))
+		var slot: Dictionary = slots[inactive]
+		var mm: MultiMesh = slot["mm"]
+		var buf: PackedFloat32Array = _decor_lists.get(kind, PackedFloat32Array()) as PackedFloat32Array
 		var total: int = buf.size() / 16
+		var k: int = int(_decor_upload_i.get(kind, 0))
 		var start: int = k
 		while k < total:
 			if Time.get_ticks_usec() - t0 > budget_us:
@@ -1123,9 +1201,31 @@ func _apply_decor_budget(budget_us: int) -> void:
 			mm.set_instance_transform(k, xf)
 			mm.set_instance_custom_data(k, Color(buf[o + 12], buf[o + 13], buf[o + 14], buf[o + 15]))
 			k += 1
-		if k != start:
-			mm.visible_instance_count = k  # 一次提交，避免逐株上传缓冲
+		if k != start or (total == 0 and k == 0):
+			mm.visible_instance_count = k
 		_decor_upload_i[kind] = k
+		if k < total:
+			all_done = false
+	if not all_done:
+		return
+	# 全部上传完：切换激活缓冲，旧缓冲隐藏并清空可见计数。
+	var old_active: int = _decor_active_buf
+	_decor_active_buf = inactive
+	for kind: String in ["grass", "rock", "tree"]:
+		var slots: Array = _decor_buffers.get(kind, [])
+		if slots.size() != 2:
+			continue
+		var new_slot: Dictionary = slots[inactive]
+		var old_slot: Dictionary = slots[old_active]
+		(new_slot["body"] as MultiMeshInstance3D).visible = true
+		(new_slot["hull"] as MultiMeshInstance3D).visible = true
+		(old_slot["body"] as MultiMeshInstance3D).visible = false
+		(old_slot["hull"] as MultiMeshInstance3D).visible = false
+		(old_slot["mm"] as MultiMesh).visible_instance_count = 0
+		_decor_mms[kind] = new_slot["mm"]
+	_decor_uploading = false
+	_decor_busy = false
+	_decor_center_committed = _decor_req_center
 
 
 ## P5 连片草地覆盖场：260m 大尺度决定"整片草海/整片空地"，
@@ -1416,6 +1516,8 @@ func _poll_field_upload(budget: int = 2) -> void:
 		mi.name = "GrassChunk_%d_%d" % [key.x, key.y]
 		mi.multimesh = mm
 		mi.material_override = _grass_field_mat as Material
+		# 与 L0 单株草一致：P5 草皮只接收阴影，不投高密度细碎 shadow（避免噪点与额外 shadow pass）。
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		_grass_field_root.add_child(mi)
 		_grass_field_chunks[key] = mi
 		_field_upload.remove_at(0)
@@ -1442,7 +1544,7 @@ func set_external_grass(active: bool) -> void:
 		_grass_field_root.visible = not active
 	if is_nan(_center_committed.x):
 		return
-	_rebuild_decor(_center_committed.x, _center_committed.y)
+	_rebuild_decor(_center_committed.x, _center_committed.y, true)
 	_rebuild_grass_field(_center_committed.x, _center_committed.y)
 
 
@@ -1465,9 +1567,10 @@ func _apply_palette_params(mat: ShaderMaterial) -> void:
 	mat.set_shader_parameter("grass_ground_end", float(sp.get("grass_ground_end", 300.0)))
 	mat.set_shader_parameter("grass_ground_fade", float(sp.get("grass_ground_fade", 110.0)))
 	# 地表草色与草海同源：与 GrassScatter.apply_theme 用同一组色板值（sRGB 空间混色，末尾统一转线性）。
-	var g_root: Color = ToonStyle.palette_color(_theme, 1, 1) * 0.72
-	var g_tip: Color = ToonStyle.palette_color(_theme, 1, 2)
-	var g_dry: Color = ToonStyle.palette_color(_theme, 3, 1)
+	var gc: Dictionary = ToonStyle.grass_colors(_theme)
+	var g_root: Color = gc["root"]
+	var g_tip: Color = gc["tip"]
+	var g_dry: Color = gc["dry"]
 	mat.set_shader_parameter("grass_root_col", Vector3(g_root.r, g_root.g, g_root.b))
 	mat.set_shader_parameter("grass_tip_col", Vector3(g_tip.r, g_tip.g, g_tip.b))
 	mat.set_shader_parameter("grass_dry_col", Vector3(g_dry.r, g_dry.g, g_dry.b))
@@ -1679,6 +1782,9 @@ func configure(p_new_seed: int, p_preset: String, p_hydro: bool, p_lod: bool) ->
 	_pending_data.clear()
 	_pending_mode = -1
 	_center_committed = Vector2(NAN, NAN)
+	_decor_center_committed = Vector2(NAN, NAN)
+	_decor_sig = ""
+	_decor_force_pending = false
 	for r in _rings:
 		r["center"] = Vector2(NAN, NAN)
 		r["want"] = Vector2(NAN, NAN)
@@ -1705,26 +1811,31 @@ func recentre(force: bool = false) -> void:
 		_sea_body.position.x = center.x
 		_sea_body.position.z = center.y
 
-	# 所有环共用一个吸附中心，必须同步换中心。旧实现每环用 shift*0.5
-	# 各自触发，近环跑出上千米而远环不动，环带边界错开露出"加载空带"。
+	# 关键修复（高速移动批次饥饿）：一批环任务在飞期间不改变提交中心，
+	# 上一批完成并应用后再立刻提交下一批。旧实现每次 recentre 都把
+	# _center_committed 推到玩家最新位置，冲刺时旧批次返回即被判过期丢弃，
+	# 导致地形/草高度/装饰在高速下长时间不刷新。
 	var want: Vector2 = snapped_center(center, center_snap)
-
-	# 中心确实换格时，更新 committed 并开新一代（用于日志/统计）。
-	if is_nan(_center_committed.x) or want.distance_to(_center_committed) >= center_snap * 0.5:
-		_center_committed = want
-		_generation += 1
-
-	# 对每个空闲环，只要它的目标中心 != 当前 want 就提交；已经渲染/排队着
-	# 正确中心的环跳过。用 want 而非 center 判断，避免"排队中但还没上屏"的环
-	# 被反复重提交（初始化时 center 一直是 NAN 会造成死循环）。
+	if force:
+		_force_recentre = true
+	var busy: bool = not _pending_data.is_empty()
+	if not busy:
+		for r: Dictionary in _rings:
+			if int(r["task"]) >= 0 or r.get("pending") != null:
+				busy = true
+				break
+	if busy or _rings.is_empty():
+		return
+	var need: bool = _force_recentre or is_nan(_center_committed.x) \
+			or want.distance_to(_center_committed) >= center_snap * 0.5
+	if not need:
+		return
+	_force_recentre = false
+	_center_committed = want
+	_generation += 1
+	_pending_data.clear()
 	for i in range(_rings.size()):
-		var r: Dictionary = _rings[i]
-		# P1-1：GPU job 仍 pending（工作线程未启动）也算忙，不能重复提交。
-		if int(r["task"]) >= 0 or r.get("pending") != null:
-			continue
-		var rw: Vector2 = r["want"]
-		if force or is_nan(rw.x) or rw.distance_to(want) >= center_snap * 0.5:
-			_submit_ring(i, want)
+		_submit_ring(i, want)
 
 
 func _submit_ring(index: int, want: Vector2) -> void:
@@ -1863,8 +1974,8 @@ func _process(delta: float) -> void:
 	_poll_decor_result()
 	# 水面海底深度图：工作线程算完整张图后主线程只上传一次。
 	_poll_depth_texture()
-	if not _decor_busy:
-		_apply_decor_budget(2500)
+	if _decor_uploading:
+		_apply_decor_budget(3000)
 	var now: float = Time.get_ticks_msec() * 0.001
 	# 色带雾按相机距离计算（不依赖引擎物理雾）；水面波相位随时间推进。
 	var cam: Camera3D = get_viewport().get_camera_3d()
@@ -1883,6 +1994,10 @@ func _process(delta: float) -> void:
 				if mi_node is MultiMeshInstance3D:
 					var mmi: MultiMeshInstance3D = mi_node as MultiMeshInstance3D
 					if mmi.multimesh == null:
+						continue
+					# 装饰双缓冲：只有激活缓冲参与视锥剔除/可见性，备用/正在上传的缓冲保持隐藏。
+					if root == _decor_root and int(mmi.get_meta("decor_buf", 0)) != _decor_active_buf:
+						mmi.visible = false
 						continue
 					var center_ws: Vector3 = mmi.global_transform * mmi.multimesh.get_aabb().get_center()
 					var dist_c: float = cp.distance_to(center_ws)
@@ -1953,6 +2068,9 @@ func _process(delta: float) -> void:
 		if int(_rings[i]["task"]) >= 0 or _rings[i].get("pending") != null:
 			all_idle = false
 			break
+	if all_idle and _pending_data.size() > 0 and _pending_data.size() < _rings.size():
+		# 非整批（旧档/旧中心残留）：清掉，recentre() 会按最新中心重新提交整批。
+		_pending_data.clear()
 	if all_idle and _pending_data.size() == _rings.size():
 		var batch_ok: bool = true
 		for i in range(_rings.size()):
@@ -1961,6 +2079,8 @@ func _process(delta: float) -> void:
 			if ctr.distance_to(_center_committed) >= center_snap * 0.5:
 				batch_ok = false
 				break
+		if not batch_ok:
+			_pending_data.clear()
 		if batch_ok:
 			var ta: int = Time.get_ticks_usec()
 			_pa_tex_us = 0
@@ -1985,6 +2105,9 @@ func _process(delta: float) -> void:
 					float(_pa_col_us) / 1000.0, float(tc - tb) / 1000.0,
 					float(td - tc) / 1000.0, float(te - td) / 1000.0,
 					float(te - ta) / 1000.0])
+	# 装饰节流重排（45m 一次；双缓冲上传期间不启动新任务；必须等高度环就绪）。
+	if not is_nan(_center_committed.x) and not _decor_busy and grass_heights_ready():
+		_rebuild_decor(_center_committed.x, _center_committed.y, _decor_force_pending)
 	recentre()
 	if changed:
 		rings_updated.emit()

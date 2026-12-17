@@ -953,7 +953,11 @@ func _gpu_init() -> void:
 		mi.name = ["L0_SingleBlade", "L1_ClumpCard", "L2_TuftPatch"][t]
 		mi.multimesh = mm
 		mi.material_override = mat
-		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		# 草海真实投影：L1 草簇卡 / L2 低模 patch 投真实方向光阴影（随顶点风弯折一起动），
+		# 与树石/地形共用同一 shadow map；L0 单株最密最细，直接投影会在近景产生
+		# 黑色噪点，故 L0 只接收阴影（树石/草簇/云影）并用根部 AO 表达自身层次。
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if t >= 1 \
+				else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		# 所有实例矩阵都在原点，AABB 给大包住整片草海，避免被整块视锥剔除。
 		mi.custom_aabb = AABB(Vector3(-1.0e6, -1.0e5, -1.0e6), Vector3(2.0e6, 2.0e5, 2.0e6))
 		mi.visible = false
@@ -1470,8 +1474,10 @@ func _process(_delta: float) -> void:
 		_launch_grid_build(focus)
 	if _busy and _grid_id >= 0 and WorkerThreadPool.is_task_completed(_grid_id):
 		_join_grid_task(true)
+	var now_s: float = Time.get_ticks_msec() * 0.001
 	for mat: ShaderMaterial in _mats:
 		mat.set_shader_parameter("cam_pos", focus)
+		mat.set_shader_parameter("time", now_s)
 	var p3: int = Time.get_ticks_usec() if pf else 0
 	# 分段耗时（µs）：签名/中心更新 / gpu_step / 网格提交 / 保留 / ... / total / phase / busy
 	if pf:
@@ -1597,31 +1603,38 @@ func stats() -> Dictionary:
 	}
 
 
-## 把主场景色板 / 风向 / 太阳方向 / 飓风参数灌进四层草材质。只改 uniform，不触发重建。
+## 把主场景色板 / 风向 / 太阳方向 / 飓风参数灌进三层草材质。只改 uniform，不触发重建。
 func apply_theme(theme_name: String) -> void:
-	var root_col: Color = ToonStyle.palette_color(theme_name, 1, 1) * 0.72
-	var tip_col: Color = ToonStyle.palette_color(theme_name, 1, 2)
-	var dry_col: Color = ToonStyle.palette_color(theme_name, 3, 1)
-	var rim_col: Color = ToonStyle.theme(theme_name).get("sun_color", Color(1.0, 0.86, 0.52))
-	var sun: Vector3 = ToonStyle.theme(theme_name).get("sun_dir", sun_dir)
+	var gc: Dictionary = ToonStyle.grass_colors(theme_name)
+	var root_col: Color = gc["root"]
+	var tip_col: Color = gc["tip"]
+	var dry_col: Color = gc["dry"]
+	var gsh_col: Color = gc["shadow"]
+	var th: Dictionary = ToonStyle.theme(theme_name)
+	var sun: Vector3 = th.get("sun_dir", sun_dir)
 	var wind: Vector3 = Vector3(ToonStyle.WIND_DIR.x, -0.15, ToonStyle.WIND_DIR.y)
 	var p: Dictionary = ToonStyle.SHADER_PARAMS
-	# P0-1：昼夜雾色随主题同步（live_bundle 非空时 theme() 自动取循环中间态）。
+	var wseed: int = seed
+	if world != null and is_instance_valid(world):
+		wseed = int(world.seed)
 	for mat: ShaderMaterial in _mats:
+		ToonStyle.apply_params(mat)
 		ToonStyle.apply_fog(mat, theme_name)
-		mat.set_shader_parameter("root_color", root_col)
-		mat.set_shader_parameter("tip_color", tip_col)
-		mat.set_shader_parameter("dry_color", dry_col)
-		mat.set_shader_parameter("rim_color", rim_col)
-		# S3 真方向光阴影：影内辐照度换成冷暗比例（与地形真阴影/S1 草影同色调、同深度）。
+		mat.set_shader_parameter("root_color", Vector3(root_col.r, root_col.g, root_col.b))
+		mat.set_shader_parameter("tip_color", Vector3(tip_col.r, tip_col.g, tip_col.b))
+		mat.set_shader_parameter("dry_color", Vector3(dry_col.r, dry_col.g, dry_col.b))
+		mat.set_shader_parameter("grass_shadow_pal", Vector3(gsh_col.r, gsh_col.g, gsh_col.b))
+		mat.set_shader_parameter("rim_color", th.get("sun_color", Color(1.0, 0.86, 0.52)))
 		mat.set_shader_parameter("shadow_ratio", Vector3(
 			float(p.get("grass_shadow_ratio_r", 0.31)),
 			float(p.get("grass_shadow_ratio_g", 0.30)),
 			float(p.get("grass_shadow_ratio_b", 0.49))))
 		mat.set_shader_parameter("sun_dir", sun.normalized())
 		mat.set_shader_parameter("wind_direction", wind)
+		mat.set_shader_parameter("wind_dir", Vector2(ToonStyle.WIND_DIR.x, ToonStyle.WIND_DIR.y))
 		mat.set_shader_parameter("wind_strength",
 			0.44 * float(p.get("grass_field_sway", 0.30)) / 0.30)
+		mat.set_shader_parameter("map_seed", wseed)
 		# P9 飓风参数（ToonStyle 单点调参）
 		mat.set_shader_parameter("hurricane_on", 1.0 if hurricane_enabled else 0.0)
 		mat.set_shader_parameter("hurricane_period", float(p.get("grass_hurricane_period", 54.0)))
@@ -1629,9 +1642,7 @@ func apply_theme(theme_name: String) -> void:
 		mat.set_shader_parameter("hurricane_strength", float(p.get("grass_hurricane_strength", 2.6)))
 		mat.set_shader_parameter("hurricane_wavelength", float(p.get("grass_hurricane_wavelength", 42.0)))
 		mat.set_shader_parameter("hurricane_speed", float(p.get("grass_hurricane_speed", 26.0)))
-		# S1 风格化草影：草自身两阶丛影（世界低频斑块，随风缓慢漂移）。
+		# 兼容旧参数名（shader 保留声明，不参与主链路）
 		mat.set_shader_parameter("self_shadow_strength", float(p.get("grass_self_shadow_strength", 0.28)))
 		mat.set_shader_parameter("self_shadow_scale", float(p.get("grass_self_shadow_scale", 0.21)))
 		mat.set_shader_parameter("self_shadow_sway", float(p.get("grass_self_shadow_sway", 0.42)))
-
-

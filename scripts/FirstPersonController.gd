@@ -1,9 +1,13 @@
 class_name FirstPersonController
 extends CharacterBody3D
 ## 第一人称角色控制器：鼠标视角 + WASD + 冲刺 + 跳跃 + 飞行。
-## 行走使用 CharacterBody3D 的 move_and_slide() 与地形三角面碰撞，
-## 所以能沿真实山坡上行；纯函数 ground_height() 只作为水面 / 湖面 /
-## 碰撞尚未生成时的兜底（不会把角色从真实斜坡上硬拽下来）。
+##
+## 行走改为基于地形高度场（ring_height_at O(1) 双线性采样，与渲染地形同源）的
+## 解析贴地运动，不再依赖 22.5m 粗三角碰撞面的 move_and_slide：
+##  - 斜坡上按坡度分解位移：超过可走角度时沿等高线滑行/下山，不会顶在三角面接缝上卡死；
+##  - 跳跃/下落与落地平滑，脚下高度直接取当前已提交环带的高度缓存；
+##  - 飞行按分段步进并始终夹在地表/海面以上，高速俯冲也不会穿进地底；
+##  - 采样失败（环带尚未就绪）时回退纯函数 ground_height。
 
 @export var walk_speed: float = 14.0
 @export var sprint_speed: float = 42.0
@@ -12,7 +16,10 @@ extends CharacterBody3D
 @export var gravity: float = 42.0
 @export var mouse_sensitivity: float = 0.0022
 @export var eye_height: float = 1.75
-@export var max_floor_angle_deg: float = 50.0  # 与 ToonStyle.SHADER_PARAMS["walkable_angle_deg"] 同源
+@export var max_floor_angle_deg: float = 50.0
+## 实际可攀爬上限：略高于可走提示阈值，超过后沿等高线滑行（不卡死）。
+@export var max_climb_angle_deg: float = 62.0
+@export var fly_clearance: float = 0.55
 
 @onready var camera: Camera3D = $Camera3D
 
@@ -24,53 +31,50 @@ var _yaw: float = 0.0
 var _pitch: float = 0.0
 var _last_ground: float = 0.0
 var _snap_pending: bool = false
-# 地面坡度可走性反馈（HUD 用）：来自实际碰撞法线采样，不是解析高度。
+var _grounded: bool = false
+var _slide_side: float = 1.0
+# 地面坡度可走性反馈（HUD 用）：来自高度场梯度。
 var _slope_deg: float = 0.0
 var _walkable: bool = true
 
 
 func _ready() -> void:
-	# body 原点在脚底，胶囊中心上移 0.9m（见 Main.tscn），
-	# 相机在脚底上方 eye_height 处。
 	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 	mouse_captured = true
 	floor_max_angle = deg_to_rad(max_floor_angle_deg)
-	floor_snap_length = 1.2
+	floor_snap_length = 0.0
 	global_position = Vector3(-94000.0, 0.0, 170800.0)
 	_yaw = deg_to_rad(41.0)
 	_pitch = deg_to_rad(-5.0)
 	_snap_pending = true
+	_grounded = false
+
+
+## 地表高度（含海面夹取）：优先用当前已提交环带的 O(1) 高度缓存（与渲染顶点同源），
+## 未覆盖时回退纯函数。返回 (h, valid)。
+func _surface_at(wx: float, wz: float) -> float:
+	if world == null:
+		return 0.0
+	var h: float = world.ring_height_at(wx, wz)
+	if is_nan(h) or is_inf(h):
+		h = world.ground_height(wx, wz)
+	return maxf(h, world.sea)
 
 
 func _snap_to_ground() -> void:
 	if world == null:
 		return
-	# 优先射线命中真实地形碰撞面：解析高度是连续函数，网格是离散采样，
-	# 两者在陡坡上可差数米；用解析高度直接放人会造成"站在斜坡里"被卡住。
 	var wx: float = global_position.x
 	var wz: float = global_position.z
-	var analytic: float = world.ground_height(wx, wz)
-	var surface: float = NAN
-	var space: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state
-	var q: PhysicsRayQueryParameters3D = PhysicsRayQueryParameters3D.create(
-			Vector3(wx, analytic + 200.0, wz),
-			Vector3(wx, analytic - 400.0, wz))
-	q.exclude = [get_rid()]
-	var hit: Dictionary = space.intersect_ray(q)
-	if not hit.is_empty() and hit.has("collider"):
-		var col: Object = hit["collider"]
-		# 只接受地形 / 海面碰撞体，不接受其它动态物体
-		if col is StaticBody3D:
-			surface = float((hit["position"] as Vector3).y)
-	if not is_nan(surface):
-		global_position.y = surface + 0.05
-		_last_ground = surface
-	else:
-		global_position.y = analytic + 0.05
-		_last_ground = analytic
+	var surface: float = _surface_at(wx, wz)
+	global_position.y = surface + 0.02
+	_last_ground = surface
 	velocity = Vector3.ZERO
+	_grounded = true
+	_snap_pending = false
 	world.center = Vector2(wx, wz)
 	world.recentre(true)
+	_update_slope_here()
 
 
 func setup(p_world: TerrainWorld) -> void:
@@ -86,10 +90,14 @@ func _input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_F:
 			flying = not flying
-			if not flying:
-				velocity.y = 0.0
-				_snap_pending = true
+			velocity = Vector3.ZERO
+			if flying:
+				_grounded = false
+			else:
+				# 关闭飞行后自然受重力下落并落到地表，不再瞬间硬吸到地面。
+				_grounded = false
 		elif event.keycode == KEY_R and world != null:
+			world.center = Vector2(global_position.x, global_position.z)
 			world.recentre(true)
 		elif event.keycode == KEY_ESCAPE:
 			Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
@@ -104,8 +112,8 @@ func _physics_process(delta: float) -> void:
 	if world == null:
 		return
 	if _snap_pending:
-		_snap_pending = false
 		_snap_to_ground()
+	delta = clampf(delta, 0.0001, 0.1)
 
 	var forward: Vector3 = -global_transform.basis.z
 	forward.y = 0.0
@@ -120,40 +128,10 @@ func _physics_process(delta: float) -> void:
 	if wish.length_squared() > 1.0:
 		wish = wish.normalized()
 
-	var speed: float = sprint_speed if Input.is_action_pressed("sprint") else walk_speed
 	if flying:
-		speed = fly_speed if Input.is_action_pressed("sprint") else walk_speed * 2.0
-		var vertical: float = 0.0
-		if Input.is_action_pressed("jump"):
-			vertical += 1.0
-		if Input.is_key_pressed(KEY_C):
-			vertical -= 1.0
-		velocity = wish * speed + Vector3.UP * vertical * speed
-		move_and_slide()
+		_move_flying(delta, wish)
 	else:
-		velocity.x = wish.x * speed
-		velocity.z = wish.z * speed
-		if is_on_floor() and Input.is_action_just_pressed("jump"):
-			velocity.y = jump_velocity
-		else:
-			velocity.y -= gravity * delta
-			velocity.y = maxf(velocity.y, -180.0)
-		move_and_slide()
-
-		# P7 斜坡抖动修复：解析高度 ground_height() 是连续函数，和离散网格碰撞面在
-		# 陡坡上相差可达数米。原来每帧比较两者并瞬移 Y，侧立斜坡时两个高度反复
-		# 交叉 → 相机剧烈上下抖。现在：
-		#  · 有地面碰撞（is_on_floor）时，完全信任 move_and_slide 的碰撞结果；
-		#  · 只有悬空且脚底严重陷进地形（>2m）时才用解析高度救援，且只纠一次；
-		#  · HUD 坡度取碰撞法线，玩家能直接看到脚下的可走角度。
-		# 解析高度 ground_height() 一次约 1.3ms：正常站在地面时不再每个物理帧调用，
-		# 只有下落途中（velocity.y<=0 且离地）才查，保底行为不变。
-		if not is_on_floor() and velocity.y <= 0.0:
-			var ground: float = world.ground_height(global_position.x, global_position.z)
-			if global_position.y < ground - 2.0:
-				global_position.y = ground + 0.05
-				velocity.y = 0.0
-		_update_slope()
+		_move_grounded(delta, wish)
 
 	world.center = Vector2(global_position.x, global_position.z)
 	world.recentre()
@@ -163,32 +141,130 @@ func _physics_process(delta: float) -> void:
 	camera.position.y = eye_height
 
 
-## 脚下坡度：优先取真实碰撞法线，退化时用解析高度有限差分。
-## 只在落地时更新：悬空/飞行没有可走性可言，原来在空中每个物理帧还跑
-## 4 次 ground_height()（约 5ms/tick），直接把帧率拖垮。
-func _update_slope() -> void:
-	if not is_on_floor():
+## 沿高度场行走：坡度超过可攀爬上限时剔除上坡分量并沿等高线滑行，绝不卡死。
+func _move_grounded(delta: float, wish: Vector3) -> void:
+	var speed: float = sprint_speed if Input.is_action_pressed("sprint") else walk_speed
+	var pos: Vector3 = global_position
+	var h_now: float = _surface_at(pos.x, pos.z)
+
+	if _grounded:
+		if Input.is_action_just_pressed("jump"):
+			velocity = Vector3(wish.x * speed, jump_velocity, wish.z * speed)
+			_grounded = false
+			var ny: float = pos.y + velocity.y * delta
+			pos.x += velocity.x * delta
+			pos.z += velocity.z * delta
+			var h_new: float = _surface_at(pos.x, pos.z)
+			pos.y = maxf(ny, h_new)
+			global_position = pos
+			return
+		var step_len: float = speed * delta
+		var step := Vector2(wish.x, wish.z) * step_len
+		if step.length_squared() > 1e-10:
+			var p1: Vector2 = Vector2(pos.x, pos.z) + step
+			var h1: float = _surface_at(p1.x, p1.y)
+			var dist: float = step.length()
+			var max_climb_tan: float = tan(deg_to_rad(max_climb_angle_deg))
+			if dist > 1e-5 and (h1 - h_now) / dist > max_climb_tan:
+				# 上坡过陡：只允许沿等高线方向移动（去掉沿梯度方向的分量）。
+				var e: float = 1.0
+				var gx: float = (_surface_at(pos.x + e, pos.z) - _surface_at(pos.x - e, pos.z)) / (2.0 * e)
+				var gz: float = (_surface_at(pos.x, pos.z + e) - _surface_at(pos.x, pos.z - e)) / (2.0 * e)
+				var g := Vector2(gx, gz)
+				var g2: float = g.length_squared()
+				if g2 > 1e-8:
+					var uphill_dot: float = step.dot(g)
+					if uphill_dot > 0.0:
+						var contour: Vector2 = step - g * (uphill_dot / g2)
+						# 正对陡坡没有切向分量时，固定选一侧沿等高线滑行。
+						if contour.length() < step_len * 0.15:
+							var perp: Vector2 = Vector2(-g.y, g.x) / sqrt(g2)
+							var sgn: float = 1.0 if perp.dot(step) >= 0.0 else -1.0
+							if absf(perp.dot(step)) < 1e-4:
+								sgn = _slide_side
+							contour = perp * (step_len * 0.72 * sgn)
+						step = contour
+			pos.x += step.x
+			pos.z += step.y
+			var h_prev: float = h_now
+			h_now = _surface_at(pos.x, pos.z)
+			if h_prev - h_now > 2.5:
+				# 走出陡坎/悬崖：进入下落状态而不是瞬间贴到崖底。
+				_last_ground = h_now
+				global_position = Vector3(pos.x, h_prev, pos.z)
+				velocity = Vector3(wish.x * speed, 0.0, wish.z * speed)
+				_grounded = false
+				return
+		pos.y = h_now
+		_last_ground = h_now
+		global_position = pos
+		velocity = Vector3(wish.x * speed, 0.0, wish.z * speed)
+		_update_slope_here()
 		return
-	var n: Vector3 = Vector3.UP
-	var floor_ok: bool = false
-	var count: int = get_slide_collision_count()
-	for i in range(count):
-		var col: KinematicCollision3D = get_slide_collision(i)
-		if col == null:
-			continue
-		var cn: Vector3 = col.get_normal()
-		if cn.y > 0.1 and cn.y > n.y:
-			n = cn.normalized()
-			floor_ok = true
-	if not floor_ok:
-		var wx: float = global_position.x
-		var wz: float = global_position.z
-		var d: float = 2.0
-		var hx: float = world.ground_height(wx + d, wz) - world.ground_height(wx - d, wz)
-		var hz: float = world.ground_height(wx, wz + d) - world.ground_height(wx, wz - d)
-		n = Vector3(-hx, 2.0 * d, -hz).normalized()
-	_slope_deg = rad_to_deg(acos(clampf(n.y, -1.0, 1.0)))
-	_walkable = floor_max_angle <= 0.0 or _slope_deg <= rad_to_deg(floor_max_angle)
+
+	# 空中/下落状态：水平控制 + 重力，接触地表即落地。
+	velocity.x = wish.x * speed
+	velocity.z = wish.z * speed
+	velocity.y -= gravity * delta
+	velocity.y = maxf(velocity.y, -180.0)
+	var nx: float = pos.x + velocity.x * delta
+	var nz: float = pos.z + velocity.z * delta
+	var ny: float = pos.y + velocity.y * delta
+	var h_there: float = _surface_at(nx, nz)
+	if ny <= h_there:
+		ny = h_there
+		velocity.y = 0.0
+		_grounded = true
+		_last_ground = h_there
+	global_position = Vector3(nx, ny, nz)
+	if _grounded:
+		_update_slope_here()
+
+
+## 飞行：按位移分段步进，每段都把脚底夹在地表/海面以上（含安全余量），
+## 高速飞行/俯冲都不会穿过地形或海面。
+func _move_flying(delta: float, wish: Vector3) -> void:
+	var speed: float = fly_speed if Input.is_action_pressed("sprint") else walk_speed * 2.0
+	var vertical: float = 0.0
+	if Input.is_action_pressed("jump"):
+		vertical += 1.0
+	if Input.is_key_pressed(KEY_C):
+		vertical -= 1.0
+	var dir: Vector3 = wish * speed + Vector3.UP * vertical * speed
+	var total: Vector3 = dir * delta
+	var dist: float = total.length()
+	var steps: int = int(ceil(dist / 2.0)) if dist > 0.001 else 1
+	steps = clampi(steps, 1, 64)
+	var step: Vector3 = total / float(steps)
+	var pos: Vector3 = global_position
+	for i in range(steps):
+		pos += step
+		var floor_h: float = _surface_at(pos.x, pos.z) + fly_clearance
+		if pos.y < floor_h:
+			pos.y = floor_h
+			if step.y < 0.0:
+				step.y = 0.0
+				dir.y = maxf(dir.y, 0.0)
+	global_position = pos
+	velocity = dir
+	_grounded = false
+	_last_ground = _surface_at(pos.x, pos.z)
+	_slope_deg = 0.0
+	_walkable = true
+
+
+## 脚下坡度/可走性：从高度场有限差分求梯度（O(1)，不依赖碰撞体是否就绪）。
+func _update_slope_here() -> void:
+	if world == null:
+		return
+	var wx: float = global_position.x
+	var wz: float = global_position.z
+	var e: float = 1.5
+	var hx: float = (_surface_at(wx + e, wz) - _surface_at(wx - e, wz)) / (2.0 * e)
+	var hz: float = (_surface_at(wx, wz + e) - _surface_at(wx, wz - e)) / (2.0 * e)
+	var ny: float = 1.0 / sqrt(1.0 + hx * hx + hz * hz)
+	_slope_deg = rad_to_deg(acos(clampf(ny, -1.0, 1.0)))
+	_walkable = _slope_deg <= max_floor_angle_deg + 0.01
 
 
 func position_info() -> String:
@@ -197,8 +273,6 @@ func position_info() -> String:
 	var st: Dictionary = world.stats()
 	var c: Vector2 = st["center_cell"]
 	var slope_txt: String = ("坡度 %.0f° %s" % [_slope_deg, "可走" if _walkable else "过陡"]) if not flying else "飞行"
-	# 脚下地面高度只在 HUD 刷新（5Hz）时算：优先用已生成网格的 O(1) 高度缓存，
-	# 不再每个物理帧解析求值。
 	var g: float = world.ring_height_at(global_position.x, global_position.z)
 	if is_nan(g):
 		g = world.ground_height(global_position.x, global_position.z)

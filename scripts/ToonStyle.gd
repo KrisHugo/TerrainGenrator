@@ -28,15 +28,15 @@ const THEMES: Dictionary = {
 		"sun_color": Color(1.0, 0.94, 0.82),
 		"sun_energy": 1.0,
 		"ambient": Color(0.42, 0.50, 0.66),
-		"fog": Color(0.74, 0.85, 0.91),
+		"fog": Color(0.9434, 0.9117, 0.8200),
 		"sky_top": Color(0.34, 0.58, 0.82),
 		"sky_mid": Color(0.70, 0.84, 0.92),
 		"sky_low": Color(0.94, 0.91, 0.82),
 		"cloud": Color(0.98, 0.96, 0.90),
 		"cloud_dark": Color(0.72, 0.78, 0.86),
 		"water_shallow": Color(0.42, 0.82, 0.78),
-		"water_mid": Color(0.18, 0.52, 0.70),
-		"water_deep": Color(0.13, 0.20, 0.42),
+		"water_mid": Color(0.22, 0.56, 0.72),
+		"water_deep": Color(0.17, 0.31, 0.54),
 		"foam": Color(0.96, 0.98, 0.92),
 		"glitter": Color(1.0, 0.95, 0.72),
 	},
@@ -54,15 +54,15 @@ const THEMES: Dictionary = {
 		"sun_color": Color(1.0, 0.66, 0.42),
 		"sun_energy": 1.05,
 		"ambient": Color(0.38, 0.32, 0.52),
-		"fog": Color(0.86, 0.62, 0.58),
+		"fog": Color(1.0000, 0.7357, 0.4958),
 		"sky_top": Color(0.28, 0.26, 0.56),
 		"sky_mid": Color(0.78, 0.44, 0.48),
 		"sky_low": Color(1.0, 0.76, 0.52),
 		"cloud": Color(1.0, 0.82, 0.68),
 		"cloud_dark": Color(0.56, 0.38, 0.56),
-		"water_shallow": Color(0.44, 0.72, 0.72),
-		"water_mid": Color(0.28, 0.38, 0.66),
-		"water_deep": Color(0.14, 0.14, 0.36),
+		"water_shallow": Color(0.46, 0.72, 0.74),
+		"water_mid": Color(0.32, 0.42, 0.68),
+		"water_deep": Color(0.22, 0.20, 0.42),
 		"foam": Color(1.0, 0.90, 0.80),
 		"glitter": Color(1.0, 0.78, 0.46),
 	},
@@ -80,15 +80,15 @@ const THEMES: Dictionary = {
 		"sun_color": Color(0.66, 0.78, 1.0),
 		"sun_energy": 0.85,
 		"ambient": Color(0.20, 0.26, 0.44),
-		"fog": Color(0.14, 0.19, 0.34),
+		"fog": Color(0.2594, 0.3217, 0.5018),
 		"sky_top": Color(0.05, 0.08, 0.22),
 		"sky_mid": Color(0.12, 0.18, 0.38),
 		"sky_low": Color(0.24, 0.30, 0.48),
 		"cloud": Color(0.52, 0.60, 0.78),
 		"cloud_dark": Color(0.18, 0.24, 0.42),
-		"water_shallow": Color(0.24, 0.50, 0.62),
-		"water_mid": Color(0.12, 0.28, 0.50),
-		"water_deep": Color(0.06, 0.10, 0.26),
+		"water_shallow": Color(0.26, 0.52, 0.64),
+		"water_mid": Color(0.16, 0.32, 0.54),
+		"water_deep": Color(0.10, 0.16, 0.34),
 		"foam": Color(0.80, 0.92, 1.0),
 		"glitter": Color(0.90, 0.95, 1.0),
 	},
@@ -102,6 +102,15 @@ const WIND_DIR: Vector2 = Vector2(0.82, 0.57)
 const WIND_STRENGTH: float = 1.0
 const WIND_WAVENUM: float = 0.0042  # 约 240m 一个行波周期
 
+## 体积云 / 云影公共参数（天空体积云与地表云影必须逐位同源，否则影子对不上云）。
+const CLOUD_BASE: float = 1600.0
+const CLOUD_TOP: float = 3000.0
+const CLOUD_CLUSTER: float = 0.40
+const CLOUD_CLUSTER_SCALE: float = 0.00070
+const CLOUD_SCALE: float = 0.0014
+const CLOUD_COVERAGE: float = 0.45
+const CLOUD_SHADOW_STRENGTH: float = 0.66
+
 ## 风格化数值调参总入口（美术调手感只改这里，shader 里的默认值仅为兜底）。
 ## 与主题相关的颜色/太阳/雾色不在此表——那些在每个 THEMES 里按 LUT 切换。
 const SHADER_PARAMS: Dictionary = {
@@ -114,14 +123,15 @@ const SHADER_PARAMS: Dictionary = {
 	# P0-1 全链路大气透视：地形/水面/草/树石共用同一组色带雾距离。
 	# 旧值 900→900000 在 1km 处 f≈1e-6，等于没有雾；现在近端 120m 起、
 	# 远端 880m 尽，让远环/远景草原自然融进主题雾色。
-	"fog_near": 120.0,
-	"fog_far": 880.0,
+	"fog_near": 70.0,
+	"fog_far": 620.0,
 	# 水面
 	"wave_amp": 1.4,            # Gerstner 波起伏幅度
 	"depth_half": 1440.0,       # 海底纹理覆盖半径
 	# 天空 / 体积云
 	"cloud_speed": 0.025,
 	"cloud_coverage": 0.45,     # 云量（体积云的覆盖率入口）
+	"cloud_shadow_strength": 0.66, # 云影压暗强度（地表/海/草/树石统一）
 	# 全屏轮廓
 	"outline_strength": 0.55,   # Sobel 线强度
 	"outline_ink_r": 0.10,
@@ -136,8 +146,8 @@ const SHADER_PARAMS: Dictionary = {
 	"grass_gust": 0.35,         # 稀疏草装饰的阵风场强度
 	# S2 草地层（地形底色，覆盖 L0–L3 草区；300m 外渐隐回基础群系色 L4）
 	"grass_ground_strength": 0.92,  # 草色地表混入强度（与草叶同色板）
-	"grass_ground_end": 300.0,      # 草地层结束距离（m，L3 100–300m 纯地形）
-	"grass_ground_fade": 110.0,     # 结束前渐隐宽度（m，190→300m 草地层渐隐交回 L4 基础群系色）
+	"grass_ground_end": 820.0,      # 草地层结束距离（m，延到雾内，减少远景草地/群系色断层）
+	"grass_ground_fade": 280.0,     # 结束前渐隐宽度（m，540→820m 草地层渐隐交回 L4 基础群系色）
 	"grass_field_step": 2.4,        # 近景草皮格距（米；每个实例是一整块密草）
 	"grass_field_radius": 175.0,    # 高密度草丛覆盖半径
 	"grass_field_chunk": 87.5,      # 草丛分块尺寸（视锥剔除粒度）
@@ -189,11 +199,21 @@ static func apply_params(mat: ShaderMaterial) -> void:
 		return
 	# Godot 4.7 的 ShaderMaterial 没有 has_parameter()；对材质不存在的 uniform
 	# 直接 set_shader_parameter 是安全的（静默忽略），故全部直写。
-	# 地形两条路径 + 水面共用的数值参数
+	# 地形两条路径 + 水面 + 草 + 树石共用的数值参数
 	for key: String in ["band_width", "facet_strength", "jitter_strength",
 			"dither_amount", "tint_strength", "fog_near", "fog_far",
-			"wave_amp", "depth_half", "cloud_speed", "cloud_coverage"]:
+			"wave_amp", "depth_half", "cloud_speed", "cloud_coverage",
+			"cloud_shadow_strength"]:
 		mat.set_shader_parameter(key, float(SHADER_PARAMS[key]))
+	# 云影公共 uniform（与 toon_sky 体积云同一组常量/风场，保证云影落在真实云团下）
+	mat.set_shader_parameter("cloud_base", CLOUD_BASE)
+	mat.set_shader_parameter("cloud_top", CLOUD_TOP)
+	mat.set_shader_parameter("cloud_cluster", CLOUD_CLUSTER)
+	mat.set_shader_parameter("cloud_cluster_scale", CLOUD_CLUSTER_SCALE)
+	mat.set_shader_parameter("cloud_scale", CLOUD_SCALE)
+	mat.set_shader_parameter("cloud_coverage", CLOUD_COVERAGE)
+	mat.set_shader_parameter("wind_dir", WIND_DIR)
+	mat.set_shader_parameter("wind_speed", WIND_STRENGTH)
 	# 全屏轮廓
 	mat.set_shader_parameter("strength", float(SHADER_PARAMS["outline_strength"]))
 	mat.set_shader_parameter("ink", Color(
@@ -216,6 +236,17 @@ static func apply_fog(mat: ShaderMaterial, theme_name: String = DEFAULT_THEME) -
 
 static func theme_names() -> Array:
 	return ["day", "dusk", "night"]
+
+
+## 草地统一色组（sRGB）：L3 地表草层、草海 L0-L2、P5 草场、稀疏草共用，
+## 所有消费方都从这里取值，禁止各自再乘不同系数。
+static func grass_colors(theme_name: String = DEFAULT_THEME) -> Dictionary:
+	return {
+		"root": palette_color(theme_name, 1, 1) * 0.72,
+		"tip": palette_color(theme_name, 1, 2),
+		"dry": palette_color(theme_name, 3, 1),
+		"shadow": palette_color(theme_name, 1, 0),
+	}
 
 
 ## 昼夜循环的活动主题包：由 Main 在每帧用 SkyLookModel.sample() 灌入。

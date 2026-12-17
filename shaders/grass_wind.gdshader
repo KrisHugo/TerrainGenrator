@@ -1,103 +1,89 @@
 shader_type spatial;
-// 任务 3 + 任务 4：整片草浪 + 风格化光照。
-// 参考已读：L2 Spatial Shader / L3 my-grass / L4 Stylized Multimesh Grass / L6 Fresnel。
-render_mode cull_disabled, depth_prepass_alpha, ambient_light_disabled;
+#include "res://shaders/toon_common.gdshaderinc"
+render_mode cull_disabled, depth_prepass_alpha, ambient_light_disabled, fog_disabled;
+
+// 高密度草海（GrassScatter）统一着色器：
+// - 顶点：解析草场 + 逐株姿态；风绕根部把草叶压倒（Rodrigues 旋转，保持叶长不变），
+//         大风/飓风时草被吹倒压向地面，不再被水平位移拉长。
+// - 片元：与地表草地层共用 toon_grass_col 色场；与地形/水/树石共用同一雾、同一暗部配方、
+//         同一两色打包；light() 统一吃真方向光阴影 × 云影。
 
 // ---- 逐株数据（由 GrassScatter 写入 MultiMesh.INSTANCE_CUSTOM）----
-// r = 逐株相位种子（烘焙时由世界格 hash），g = 色调变体，b/a = 绝对世界 XZ。
-// 注意：相位用世界坐标 hash，不用 INSTANCE_ID —— 避免天气/风向改变时相位跟着实例顺序跳。
-
-// ---- 任务 3：风 ----
-uniform vec3 wind_direction = vec3(0.82, -0.15, 0.55); // 严禁零向量（避坑 1）
-uniform float wind_strength = 0.44;      // 尖端最大水平位移（米）；1.2m 草 ⇒ 36% 摆幅
-uniform float gust_wavelength = 15.0;    // 阵风波宽 10~20m
-uniform float gust_speed = 1.6;          // 波前推进速度（世界单位/秒）
-uniform float gust_strength = 0.78;      // 阵风层占比
-uniform float gust_dir_variance = 0.55;  // 阵风带来的方向扰动（弧度）
-uniform float jitter_speed = 15.0;       // 抖动层频率 sin(TIME*15 + phase)
-uniform float jitter_strength = 0.30;    // 抖动层占比
-uniform float stiffness = 0.16;          // 贝塞尔 p1：根部刚度
-uniform float wind_enabled = 1.0;        // 验收用：0=关风，草必须完全静止不抽搐
-// P9：矩阵回归用固定时间覆盖（>=0 生效）；正常游玩保持 -1 走内建 TIME。
+// r = 逐株相位种子，g = 色调变体，b/a = 绝对世界 XZ。
+uniform vec3 wind_direction = vec3(0.82, -0.15, 0.57);
+uniform float wind_strength = 0.44;
+uniform float gust_wavelength = 15.0;
+uniform float gust_speed = 1.6;
+uniform float gust_strength = 0.78;
+uniform float gust_dir_variance = 0.55;
+uniform float jitter_speed = 15.0;
+uniform float jitter_strength = 0.30;
+uniform float stiffness = 0.16;
+uniform float wind_enabled = 1.0;
 uniform float time_override = -1.0;
+// P9 偶发飓风
+uniform float hurricane_on = 1.0;
+uniform float hurricane_period = 54.0;
+uniform float hurricane_peak = 0.10;
+uniform float hurricane_strength = 2.6;
+uniform float hurricane_wavelength = 42.0;
+uniform float hurricane_speed = 26.0;
 
-// ---- P9 偶发飓风：低频包络（数分钟一次）+ 空间行进波前 ----
-// 大部分时间 hurricane≈0（只看普通风场）；峰值时整片草被压到接近地面。
-uniform float hurricane_on = 1.0;        // 0=关闭飓风（对照/回归用）
-uniform float hurricane_period = 54.0;   // 周期（秒）
-uniform float hurricane_peak = 0.10;     // 峰值窗口占周期比例
-uniform float hurricane_strength = 2.6;  // 额外弯折量（米）
-uniform float hurricane_wavelength = 42.0; // 波前宽度（米）
-uniform float hurricane_speed = 26.0;    // 波前推进速度（米/秒）
-
-// 周期哈希：只用整数周期号，保证同一周期内全场一致（不是逐株随机）。
-float cycle_hash(float c) {
-	return fract(sin(c * 127.1 + 3.7) * 43758.5453);
-}
-
-// ---- 任务 4：配色 / 光照 ----
-uniform vec3 root_color : source_color = vec3(0.16, 0.30, 0.11);
-uniform vec3 tip_color : source_color = vec3(0.62, 0.78, 0.26);
-uniform vec3 dry_color : source_color = vec3(0.72, 0.63, 0.30);
+// ---- 配色 / 光照（颜色全部为 sRGB 调色空间，与地形色板一致）----
+uniform vec3 root_color = vec3(0.38, 0.52, 0.35);
+uniform vec3 tip_color = vec3(0.72, 0.79, 0.44);
+uniform vec3 dry_color = vec3(0.78, 0.64, 0.42);
+uniform vec3 grass_shadow_pal = vec3(0.29, 0.33, 0.49);
 uniform float dry_amount = 0.35;
-uniform float noise_scale = 0.09;        // 世界噪声频率（与地表共用同一 fbm）
-uniform float ao_strength : hint_range(0.0, 1.0) = 0.55;
-uniform float sss_strength = 0.45;       // 假透光（上半段）
-// S1 风格化草影：自身两阶丛影（世界低频斑块，随风缓慢漂移），零额外 pass。
-uniform float self_shadow_strength = 0.28; // 丛影最大压暗幅度
-uniform float self_shadow_scale = 0.21;    // 世界频率（1/m，约 5m 一簇）
-uniform float self_shadow_sway = 0.42;     // 随风漂移速度（米/秒 等价）
-uniform float fresnel_strength = 0.28;   // 边缘光（上半段，去塑料感）
-uniform float fresnel_power = 4.0;
-// S3 真方向光阴影：落在真实 shadow map 里的草叶不是乘黑，而是把辐照度换到与地形
-// 真阴影/S1 草影同一冷暗比例（线性，乘太阳色/能量，黄昏/夜晚自动同步；偏蓝紫）。
-uniform vec3 shadow_ratio = vec3(0.31, 0.30, 0.49);
-uniform vec3 rim_color : source_color = vec3(1.0, 0.86, 0.52);
-uniform vec3 sun_dir = vec3(-0.6, 0.5, -0.62);
-uniform float terrain_normal_blend = 0.75; // 草法线向地形法线（实例 Y 轴）混合
-// P0-1 全链路大气透视：颜色带 :source_color，已在线性空间；雾色同空间混，
-// 严禁再 pow(2.2)（P8 夜间泛白教训）。雾距由 ToonStyle.apply_fog 统一注入。
-uniform vec3 fog_color : source_color = vec3(0.74, 0.85, 0.91);
+uniform float noise_scale = 0.09;
+uniform float ao_strength = 0.45;
+uniform int map_seed = 1;
+uniform float terrain_normal_blend = 0.75;
+uniform vec3 sun_dir = vec3(0.246, 0.848, -0.469);
+uniform vec3 fog_color = vec3(0.74, 0.85, 0.91);
 uniform float fog_near = 120.0;
 uniform float fog_far = 880.0;
-// S2：L2 低模 patch 淡出起点（GrassScatter.lod_far=100m）；100m 外交给地形草地层。
 uniform float far_dist = 100.0;
 
-// ---- LOD 档位（S2：每档一种表示）----
-// 0 = L0 单株草 / 1 = L1 草簇卡 / 2 = L2 低模草丛 patch
+// ---- LOD 档位 / 相机 ----
 uniform int lod_tier = 0;
 uniform vec2 field_origin = vec2(0.0);
 uniform vec3 cam_pos = vec3(0.0);
 
-// ---- P10（P1）：四档显卡常驻环带 ----
-// MultiMesh 实例编号 → (格索引, 格内席位)：格索引查该档 N×1 配额表得到相对相机格的
-// 偏移 (dx,dz) 与该格配额 n0；格内席位 k×stride 是同一序列的 LOD 子集起点。
-// 位置/朝向/高度/色调全部由世界格整数 hash + 高度网格纹理现算（与 CPU quota 点集
-// 逐式一致）。实例缓冲启动传一次，移动时只更新很小的配额纹理与 gpu_cam_cell。
+// ---- P10 GPU 常驻环带 ----
 uniform float gpu_mode = 0.0;
 uniform int gpu_seed = 1337;
 uniform float gpu_tile = 8.0;
 uniform vec2 gpu_cam_cell = vec2(0.0, 0.0);
-uniform sampler2D gpu_grid_tex : filter_nearest, repeat_disable;   // n×n RGBAF: y, nx, nz, growth
-uniform sampler2D gpu_ring_tex : filter_nearest, repeat_disable;   // N×1 RGBAF: (dx, dz, n0, 1)
-uniform sampler2D gpu_perm_tex : filter_nearest, repeat_disable;   // 1600×4 RGBAF: 4 份置换表
-uniform int gpu_stride = 1;       // 本档下标步长（1/2/10/30）
-uniform int gpu_seats = 1600;     // 本档每格实例池席位 ceil(1600/stride)
-uniform int gpu_ring_cells = 25;  // 本档环带格数（配额纹理宽度）
+uniform sampler2D gpu_grid_tex : filter_nearest, repeat_disable;
+uniform sampler2D gpu_ring_tex : filter_nearest, repeat_disable;
+uniform sampler2D gpu_perm_tex : filter_nearest, repeat_disable;
+uniform int gpu_stride = 1;
+uniform int gpu_seats = 1600;
+uniform int gpu_ring_cells = 25;
 uniform vec2 gpu_grid_origin = vec2(0.0, 0.0);
 uniform vec2 gpu_grid_inv = vec2(1.0, 1.0);
 uniform float gpu_grid_n = 2.0;
 
-varying float v_h;        // UV.y 高度权重（根 0 → 尖 1）
-varying float v_tint;     // 逐株色调
-varying float v_btint;    // L1/L2 顶点色逐株色调偏移（0..1）
-varying vec2 v_world;     // 世界 XZ
-varying float v_wind;     // 本株风强，供 wind shadow 使用
+// 兼容旧参数名（着色器内部不再直接使用，保留避免旧材质写入告警/工具参数检查失败）
+uniform float sss_strength = 0.45;
+uniform float self_shadow_strength = 0.28;
+uniform float self_shadow_scale = 0.21;
+uniform float self_shadow_sway = 0.42;
+uniform float fresnel_strength = 0.28;
+uniform float fresnel_power = 4.0;
+uniform vec3 shadow_ratio = vec3(0.31, 0.30, 0.49);
+uniform vec3 rim_color = vec3(1.0, 0.86, 0.52);
 
-// 注：TAU 是 Godot spatial shader 内建常量，无需自定义。
+varying float v_h;
+varying float v_tint;
+varying float v_btint;
+varying vec2 v_world;
+varying float v_wind;
+varying vec3 v_wpos;
+varying vec3 v_wn;
 
-// ---------- 值噪声 / FBM（世界坐标滚动采样）----------
-float hash21(vec2 p) {
+float hash21_legacy(vec2 p) {
 	p = fract(p * vec2(123.34, 456.21));
 	p += dot(p, p + 45.32);
 	return fract(p.x * p.y);
@@ -107,10 +93,10 @@ float noise2(vec2 p) {
 	vec2 i = floor(p);
 	vec2 f = fract(p);
 	vec2 u = f * f * (3.0 - 2.0 * f);
-	float a = hash21(i);
-	float b = hash21(i + vec2(1.0, 0.0));
-	float c = hash21(i + vec2(0.0, 1.0));
-	float d = hash21(i + vec2(1.0, 1.0));
+	float a = hash21_legacy(i);
+	float b = hash21_legacy(i + vec2(1.0, 0.0));
+	float c = hash21_legacy(i + vec2(0.0, 1.0));
+	float d = hash21_legacy(i + vec2(1.0, 1.0));
 	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
@@ -126,15 +112,8 @@ float fbm(vec2 p) {
 	return v;
 }
 
-// P0-2：4x4 有序抖动 —— 屏幕空间固定，不会随相机移动闪烁（TAA 友好）。
-float bayer4(vec2 c) {
-	const float m[16] = float[16](
-		 0.0,  8.0,  2.0, 10.0,
-		12.0,  4.0, 14.0,  6.0,
-		 3.0, 11.0,  1.0,  9.0,
-		15.0,  7.0, 13.0,  5.0);
-	ivec2 p = ivec2(mod(floor(c), 4.0));
-	return m[p.y * 4 + p.x] / 16.0;
+float cycle_hash(float c) {
+	return fract(sin(c * 127.1 + 3.7) * 43758.5453);
 }
 
 // ---------- P10 GPU 常驻层的整数哈希（与 TerrainKernel.hash2 逐位一致）----------
@@ -148,14 +127,10 @@ float gpu_hash2(int ix, int iz, int seed) {
 	return float(gpu_hash_bits(ix, iz, seed)) / 4294967295.0;
 }
 
-// GDScript round(): 0.5 远离零取整；GLSL round() 对 .5 的行为由实现定，这里显式写死。
 float gpu_round(float x) {
 	return x >= 0.0 ? floor(x + 0.5) : -floor(-x + 0.5);
 }
 
-// CPU 的 round(世界坐标×10)：世界坐标为负时 .5 必须向负方向取整（远离零）。
-// 世界坐标 = 格号×格宽 + 格内偏移（米）；格号×(格宽×10) 是精确整数，只对格内偏移取整。
-// P2：格宽按档给（近景 8m / 远带 24m），所以 tile10 由 gpu_tile 传入。
 int gpu_world_key(int cell_i, float inner_m, int tile10) {
 	int base = cell_i * tile10;
 	return cell_i >= 0 ? base + int(floor(inner_m * 10.0 + 0.5))
@@ -163,37 +138,41 @@ int gpu_world_key(int cell_i, float inner_m, int tile10) {
 }
 
 void vertex() {
-	float wt = time_override >= 0.0 ? time_override : TIME;  // 矩阵回归可冻结
+	float wt = time_override >= 0.0 ? time_override : time;
 	float t = clamp(UV.y, 0.0, 1.0);
 	v_h = t;
-	// 逐株数据：非 GPU 档来自实例自定义数据；GPU 档由世界格 + 序号现算。
 	float phase_r = INSTANCE_CUSTOM.r;
 	float tint_g = INSTANCE_CUSTOM.g;
 	vec2 wpos = field_origin + INSTANCE_CUSTOM.ba;
-	// S2：L1/L2 低模用顶点色 r 做逐株色调扰动（不再靠逐株独立风相位区分）。
 	v_btint = clamp(COLOR.r, 0.0, 1.0);
-	vec3 origin;
-	vec3 up_n = vec3(0.0, 1.0, 0.0);
-	bool gpu_invalid = false;
+	v_world = wpos;
 
-	if (gpu_mode > 0.5) {
-		// 四档统一环带：实例池 = 环带格数 × gpu_seats。ci 是环带格索引，k 是格内席位。
+	// 风方向（世界 XZ）：零向量兜底，绝不允许归一化 NaN。
+	vec2 wd2 = wind_direction.xz;
+	if (dot(wd2, wd2) < 0.0001)
+		wd2 = vec2(1.0, 0.0);
+	wd2 = normalize(wd2);
+
+	vec3 origin = vec3(0.0);
+	vec3 up_n = vec3(0.0, 1.0, 0.0);
+	vec3 rel = vec3(0.0);
+	vec3 nlocal = vec3(0.0, 1.0, 0.0);
+	bool gpu_invalid = false;
+	bool is_gpu = gpu_mode > 0.5;
+
+	if (is_gpu) {
 		int iid = INSTANCE_ID;
 		int k = iid % gpu_seats;
 		int ci = iid / gpu_seats;
 		vec4 rin = textureLod(gpu_ring_tex, vec2((float(ci) + 0.5) / float(gpu_ring_cells), 0.5), 0.0);
-		ivec2 rel = ivec2(int(floor(rin.r + 0.5)), int(floor(rin.g + 0.5)));
+		ivec2 rel_c = ivec2(int(floor(rin.r + 0.5)), int(floor(rin.g + 0.5)));
 		ivec2 wc = ivec2(int(floor(gpu_cam_cell.x + 0.5)),
-				int(floor(gpu_cam_cell.y + 0.5))) + rel;
+				int(floor(gpu_cam_cell.y + 0.5))) + rel_c;
 		int n0 = int(floor(rin.b + 0.5));
 		int kk = k * gpu_stride;
 		if (kk >= n0) {
-			// 超出该格配额：不在这里 return（Godot 禁止 vertex 里 return），
-			// 记标志后整株折成一点并跳过风/纹理计算。
 			gpu_invalid = true;
-			origin = vec3(0.0);
 		} else {
-			// 位置：与 CPU quota 点集完全同式（置换表 + 偏移 + 抖动）。
 			int pidx = clamp(int(gpu_hash2(wc.x, wc.y, gpu_seed + 601) * 4.0), 0, 3);
 			int off = int(gpu_hash2(wc.x, wc.y, gpu_seed + 602) * 1600.0) % 1600;
 			float puv_x = (float((kk + off) % 1600) + 0.5) / 1600.0;
@@ -208,14 +187,10 @@ void vertex() {
 			float lz = (float(gz) + 0.15 + h2 * 0.7) * cell_m;
 			float wx = float(wc.x) * gpu_tile + lx;
 			float wz = float(wc.y) * gpu_tile + lz;
-			// 姿态 hash 用 round(世界坐标×10)：CPU 点集先把位置存成 float32 世界坐标再 ×10 取整
-			// （94000 量级下 ulp≈0.0078，×10 后 0.078，必须先在 float32 世界坐标上落地再减掉
-			// 格原点，才能和 CPU 落在同一边）；负格 .5 方向由 gpu_world_key 处理。
 			int tile10 = int(floor(gpu_tile * 10.0 + 0.5));
 			int kx = gpu_world_key(wc.x, wx - float(wc.x) * gpu_tile, tile10);
 			int kz = gpu_world_key(wc.y, wz - float(wc.y) * gpu_tile, tile10);
 
-			// 高度(y) / 坡面法线(nx,nz) / 生长因子：65×65 网格纹理手动双线性，同 _grid_query_hg。
 			vec2 g = (vec2(wx, wz) - gpu_grid_origin) * gpu_grid_inv;
 			float gn = gpu_grid_n;
 			float ix0 = clamp(floor(g.x), 0.0, gn - 2.0);
@@ -236,11 +211,9 @@ void vertex() {
 			vec3 up = normalize(up0 + vec3(tilt_x, 0.0, tilt_z));
 			float yaw = gpu_hash2(kx * 7 + kz, kx - kz * 3, gpu_seed + 23) * TAU;
 			vec3 right = vec3(1.0, 0.0, 0.0) - up * up.x;
-			if (dot(right, right) < 0.0001) {
+			if (dot(right, right) < 0.0001)
 				right = vec3(0.0, 0.0, -1.0) - up * up.z;
-			}
 			right = normalize(right);
-			// Vector3.rotated(up, yaw) 的 Rodrigues 展开。
 			float cy = cos(yaw);
 			float sy = sin(yaw);
 			right = right * cy + cross(up, right) * sy + up * dot(up, right) * (1.0 - cy);
@@ -248,187 +221,158 @@ void vertex() {
 			float s = (0.8 + gpu_hash2(kx + 101, kz * 3 - 17, gpu_seed + 24) * 0.4) * gv.a;
 
 			origin = vec3(wx, wy, wz);
-			// 实例矩阵为恒等（缓冲零变换），本地顶点直接摆到世界坐标。
-			VERTEX = right * VERTEX.x + (up * s) * VERTEX.y + forward * VERTEX.z + origin;
+			rel = right * VERTEX.x + (up * s) * VERTEX.y + forward * VERTEX.z;
+			up_n = up;
+			// 世界法线：低模档把网格法线与坡面法线混合；草法线向地形法线靠拢保证受光统一。
+			vec3 nl = normalize(right * NORMAL.x + up * NORMAL.y + forward * NORMAL.z);
+			if (lod_tier >= 1)
+				nl = normalize(mix(nl, up, 0.35));
+			nlocal = normalize(mix(nl, up, terrain_normal_blend));
 			phase_r = gpu_hash2(kx + 5, kz * 13, gpu_seed + 25);
 			tint_g = gpu_hash2(kx + 9, kz * 17, gpu_seed + 26);
 			wpos = vec2(wx, wz);
-			up_n = up;
 		}
 	} else {
-		// 实例原点（世界坐标）—— 整株共用一阵风，叶片不会被撕开。
 		origin = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+		rel = VERTEX;
+		vec3 nl = NORMAL;
+		if (lod_tier >= 1)
+			nl = normalize(mix(nl, vec3(0.0, 1.0, 0.0), 0.35));
+		nlocal = normalize(mix(nl, vec3(0.0, 1.0, 0.0), terrain_normal_blend));
 	}
+
 	v_tint = clamp(tint_g, 0.0, 1.0);
-	v_world = wpos;
 
 	if (gpu_invalid) {
 		VERTEX = vec3(0.0);
 		NORMAL = vec3(0.0, 1.0, 0.0);
 		v_wind = 0.0;
+		v_wpos = vec3(0.0);
+		v_world = vec2(0.0);
+		v_wn = vec3(0.0, 1.0, 0.0);
 	} else {
-		// ---- 阵风层：世界 XZ 滚动 FBM，波宽 10~20m ----
-		// 避坑 1：wind_direction 零向量 ⇒ 归一化 NaN ⇒ 整片草消失。此处强制兜底。
-		vec2 wd = wind_direction.xz;
-		if (dot(wd, wd) < 0.0001) {
-			wd = vec2(1.0, 0.0);
-		}
-		wd = normalize(wd);
-		vec2 gwind = -wd;                                   // 波前从一侧推向另一侧
+
+		// ---- 阵风层（世界 XZ 滚动 FBM，波宽 10~20m）+ 抖动 + 偶发飓风 ----
+		vec2 gwind = -wd2;
 		vec2 gust_uv = origin.xz / gust_wavelength
-			- gwind * (wt * gust_speed / gust_wavelength)
-			+ vec2(phase_r * 0.0);                          // 相位不参与阵风（保持连片）
+			- gwind * (wt * gust_speed / gust_wavelength);
 		float gust = fbm(gust_uv + vec2(11.3, 7.1));
-		float gust01 = smoothstep(0.22, 0.62, gust);         // 风带（可辨的推进波前）
-
-		// 阵风微调风向，让草浪不是笔直平移。
+		float gust01 = smoothstep(0.22, 0.62, gust);
 		float ang = (gust - 0.5) * gust_dir_variance;
-		mat2 rot = mat2(vec2(cos(ang), -sin(ang)), vec2(sin(ang), cos(ang)));
-		vec2 dir2 = normalize(rot * wd);
+		mat2 rot_w = mat2(vec2(cos(ang), -sin(ang)), vec2(sin(ang), cos(ang)));
+		vec2 dir2 = normalize(rot_w * wd2);
 
-		// ---- 抖动层：sin(TIME*15 + phase)，相位来自世界坐标 hash（非 INSTANCE_ID）----
-		// phase_r 是烘焙时按世界坐标 hash 写入的，邻株天然不同步。
-		// S2：L0 逐株抖动；L1 草簇只保留很弱的卡级抖动；L2 低模 patch 关掉逐株抖动，只留整体阵风。
 		float tier_jit = lod_tier == 0 ? 1.0 : (lod_tier == 1 ? 0.28 : 0.0);
 		float tier_bend = lod_tier == 0 ? 1.0 : (lod_tier == 1 ? 0.72 : 0.50);
 		float phase = phase_r * TAU;
 		float jitter = sin(wt * jitter_speed + phase);
-		float jitter01 = 0.5 + 0.5 * jitter;                 // (-1,1) → (0,1)：只倒下回摆，不左右对称甩
+		float jitter01 = 0.5 + 0.5 * jitter;
 		jitter01 = mix(0.5, jitter01, tier_jit);
 
-		// ---- 合成弯曲量（始终 ≥0：顺风向倒下，绝不反向）----
-		float bend = wind_strength * wind_enabled
+		// 弯折角（弧度）：位移系数 × 角度增益；飓风峰值压到接近 90°。
+		float bend_m = wind_strength * wind_enabled
 			* mix(1.0 - gust_strength, 1.0, gust01)
 			* mix(1.0 - jitter_strength, 1.0, jitter01) * tier_bend;
 
-		// ---- P9 飓风：周期门控 × 时间钟形包络 × 空间行进波前 ----
-		// 周期哈希决定该周期是否出现、峰值时刻与强度倍率 —— 偶发而非每周期都来。
 		float cyc = floor(wt / max(hurricane_period, 1.0));
 		float local_t = fract(wt / max(hurricane_period, 1.0));
-		float fire = step(0.52, cycle_hash(cyc));        // 约 48% 的周期有飓风
+		float fire = step(0.52, cycle_hash(cyc));
 		float peak_at = 0.28 + 0.44 * cycle_hash(cyc + 19.0);
 		float hw = max(hurricane_peak, 0.01);
 		float dt = (local_t - peak_at) / hw;
-		float envelope = exp(-dt * dt * 2.2);             // 钟形，峰值附近才压倒
-		// 波前沿风向扫过：投影 / 波长 - 时间推进，平滑带只在波峰附近强。
-		float proj = dot(origin.xz, wd);
+		float envelope = exp(-dt * dt * 2.2);
+		float proj = dot(origin.xz, wd2);
 		float front = sin((proj / max(hurricane_wavelength, 1.0)
 				- wt * hurricane_speed / max(hurricane_wavelength, 1.0)) * TAU);
 		float band = smoothstep(0.05, 0.85, front);
 		float hurricane = hurricane_on * wind_enabled * fire * envelope * band
 			* hurricane_strength * (0.75 + 0.5 * cycle_hash(cyc + 7.0));
-		bend += hurricane * tier_bend;                   // 与常态风同向，绝不反向
-		v_wind = bend;
+		bend_m += hurricane * tier_bend;
 
-		// ---- 三次贝塞尔剖面：p0 根(0) / p1 根+刚度 / p2 根+风向×弯曲 / p3 尖端 ----
+		// 茎秆弯折沿高度按 S 形分布：根部固定、叶尖满幅，绕根部刚性旋转保持叶长不被拉长。
 		float it = 1.0 - t;
 		float bez = 3.0 * it * it * t * stiffness
 			+ 3.0 * it * t * t * 1.0
-			+ t * t * t * 1.0;                                // 0→1 平滑 S 形
-		// 避坑 2：位移必须乘 pow(UV.y,k)，根部才不动；否则整片像布平移。
-		float weight = bez * pow(t, 1.4);
-		vec3 wind_world = vec3(dir2.x, 0.0, dir2.y) * bend * weight;
+			+ t * t * t * 1.0;
+		float weight = bez * pow(t, 1.20);
+		float bend_angle = clamp(bend_m * 0.95, 0.0, 1.50);
+		float angle_v = bend_angle * weight;
+		v_wind = bend_angle;
 
-		// 世界位移 → 局部位移（vec4*MODEL_MATRIX = 逆旋转，L4 同款做法；GPU 档模型矩阵为恒等）。
-		VERTEX += (vec4(wind_world, 0.0) * MODEL_MATRIX).xyz;
-
-		// 草法线向地形法线混合：非 GPU 档实例 Y 轴即坡面法线，局部写成 UP 经实例矩阵变换，
-		// 再加一点顺风倾斜让受光随草浪变化；GPU 档直接就是世界坡面法线。
-		// P9：tier3 大贴片有真实 NORMAL 数组，用它与坡面法线混合，远景才有体积明暗。
-		vec3 n = (gpu_mode > 0.5) ? normalize(up_n) : vec3(0.0, 1.0, 0.0);
-		if (lod_tier >= 1) {
-			// S2：L1/L2 低模用 mesh 自带法线（每株/每卡不同朝向）与坡面法线混合，避免整块平板感。
-			n = normalize(mix(NORMAL, vec3(0.0, 1.0, 0.0), 0.35));
+		vec3 final_world;
+		if (is_gpu) {
+			vec3 rel_bent = toon_bend_rotate(rel, up_n, dir2, angle_v);
+			vec3 n_bent = toon_bend_rotate(nlocal, up_n, dir2, angle_v * 0.65);
+			VERTEX = origin + rel_bent;
+			NORMAL = normalize(n_bent);
+			v_wpos = VERTEX;
+			v_wn = normalize(NORMAL);
+		} else {
+			vec3 wd_loc3 = transpose(mat3(MODEL_MATRIX)) * vec3(dir2.x, 0.0, dir2.y);
+			vec2 wd_loc = wd_loc3.xz;
+			if (dot(wd_loc, wd_loc) < 1e-6)
+				wd_loc = vec2(1.0, 0.0);
+			wd_loc = normalize(wd_loc);
+			vec3 v_bent = toon_bend_rotate(VERTEX, vec3(0.0, 1.0, 0.0), wd_loc, angle_v);
+			vec3 n_bent = toon_bend_rotate(nlocal, vec3(0.0, 1.0, 0.0), wd_loc, angle_v * 0.65);
+			VERTEX = v_bent;
+			NORMAL = normalize(n_bent);
+			final_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+			v_wpos = final_world;
+			v_wn = normalize(mat3(MODEL_MATRIX) * NORMAL);
 		}
-		n = mix(n, normalize(vec3(dir2.x, 2.0, dir2.y)), 1.0 - terrain_normal_blend);
-		NORMAL = n;
 	}
-}
+	}
 
 void fragment() {
-	// ---- 双色梯度 + 噪声枯斑（与地表共用 fbm 的同一世界坐标）----
-	vec3 col = mix(root_color, tip_color, smoothstep(0.0, 0.92, v_h));
-	float patch = fbm(v_world * noise_scale + vec2(3.7, 9.2));
-	float dry = smoothstep(0.55, 0.78, patch) * dry_amount;
-	col = mix(col, dry_color, dry * (0.35 + 0.65 * v_h));
-	col *= mix(0.88, 1.12, v_tint);
-	// S2：L1/L2 用顶点色做逐株色调/明暗扰动（代替逐株风相位带来的差异）。
-	if (lod_tier >= 1) {
-		col *= mix(0.80, 1.16, v_btint);
-	}
+	float wt = time_override >= 0.0 ? time_override : time;
+	// 与地形草层（L3）共用同一世界色场，保证 L2→L3 过渡颜色连续。
+	vec3 base = toon_grass_col(v_world, root_color, tip_color, dry_color,
+			map_seed, wt, wind_dir, 0.5);
+	// 叶片从根到尖的自然明暗（根部略暗、尖端略亮，平均≈地表草色），不再出现旧版反向 AO。
+	float hgrad = smoothstep(0.0, 0.92, v_h);
+	vec3 col = base * mix(0.91, 1.18, hgrad);
+	// 逐株色调（均值 1.0）+ 低模档顶点色扰动（均值 1.0），不改变整体色相。
+	col *= mix(0.93, 1.07, v_tint);
+	if (lod_tier >= 1)
+		col *= mix(0.90, 1.10, v_btint);
+	// 根部接触 AO。
+	float root_ao = mix(1.0 - ao_strength * 0.55, 1.0, smoothstep(0.0, 0.32, v_h));
+	col *= root_ao;
+	// 与地形一致的刻面色阶（极轻微，让草叶受光方向与坡面/地表同源）。
+	vec3 key = toon_key_dir(normalize(sun_dir));
+	float ndl = clamp(dot(normalize(v_wn), key) * 0.5 + 0.5, 0.0, 1.0);
+	float b1 = smoothstep(0.58, 0.62, ndl);
+	float b2 = smoothstep(0.78, 0.82, ndl);
+	col *= 0.95 + 0.08 * b1 + 0.02 * b2;
+	// 风越大草叶略压暗（体积感），幅度温和，与地面草色保持同亮度级。
+	col *= 1.0 - 0.10 * smoothstep(0.35, 1.35, v_wind);
 
-	// ---- 底部 AO：任务书写 pow(UV.y,5)，其 UV 约定为根=1；本工程根=0，
-	//      故用 pow(1-UV.y,5) 表达同一“根暗尖亮”意图。----
-	float ao = mix(1.0 - ao_strength, 1.0, pow(1.0 - v_h, 5.0));
-	col *= ao;
+	vec3 col_shade = toon_shade_of(col, grass_shadow_pal);
+	float dist = distance(v_wpos, cam_pos);
+	float fog_k = smoothstep(fog_near, fog_far, dist);
 
-	// 风越强大，草越显暗绿（L3 wind shadow，强化草浪的体积感）。
-	col *= 1.0 - 0.30 * smoothstep(0.10, 0.36, v_wind);
-
-	// ---- S1 草自身暗部：两阶丛影（世界低频）+ 叶层根部更暗，随风轻摆 ----
-	// 与地形色阶同口径：不连续渐变，两档色块 + 硬边，避免整片草海像一块平涂布。
-	float s1t = time_override >= 0.0 ? time_override : TIME;
-	vec2 sswd = wind_direction.xz;
-	if (dot(sswd, sswd) < 0.0001) {
-		sswd = vec2(1.0, 0.0);
-	}
-	sswd = normalize(sswd);
-	vec2 ssp = v_world * self_shadow_scale + sswd * (s1t * self_shadow_sway);
-	float sc1 = noise2(ssp + vec2(4.3, 8.1));
-	float sc2 = noise2(ssp * 2.15 - sswd * (s1t * self_shadow_sway * 1.4) + vec2(9.7, 1.3));
-	float sclump = sc1 * 0.66 + sc2 * 0.34;
-	float sc_l1 = smoothstep(0.47, 0.535, sclump);
-	float sc_l2 = smoothstep(0.66, 0.725, sclump);
-	float sdrop = (0.62 * sc_l1 + 0.38 * sc_l2) * self_shadow_strength;
-	// 根部/内叶比上梢更暗；风大时丛影略重（与地面草影同步摆动）。
-	sdrop *= mix(1.0, 0.62, smoothstep(0.35, 0.95, v_h));
-	sdrop *= 0.88 + 0.24 * smoothstep(0.15, 0.70, v_wind);
-	// S3 色调统一：自身丛影不是单纯压黑，随影深略偏冷（与地面草影/真阴影同方向）。
-	float scool = clamp(sdrop / max(self_shadow_strength, 0.001), 0.0, 1.0);
-	col *= (1.0 - sdrop) * mix(vec3(1.0), vec3(0.90, 0.94, 1.09), scool);
-
-	ALBEDO = col;
-	METALLIC = 0.0;
-	ROUGHNESS = 0.78;                 // 高粗糙度去塑料感
-	SPECULAR = 0.18;
-
-	// ---- S2：L2 低模 patch 在 74~100m 用屏幕空间 bayer 渐隐 ----
-	// 100m 外不画草几何，由地形着色器的草地层（L3，100–300m）无缝接住；不用整排 pop。
 	if (lod_tier == 2) {
 		float d2 = distance(v_world, cam_pos.xz);
 		float fade2 = 1.0 - smoothstep(far_dist - 26.0, far_dist, d2);
-		if (bayer4(FRAGCOORD.xy) > fade2) {
+		if (toon_bayer4(FRAGCOORD.xy) > fade2) {
 			discard;
 		}
 	}
 
-	// ---- P0-1 全链路大气透视 ----
-	// 距离雾：与地形/水面同一 fog_near/fog_far。ALBEDO 压向 0、EMISSION 抬向雾色，
-	// 让远处草在保留轮廓的同时收敛到雾色，夜间因雾色走 source_color 不会泛白。
-	// S2：连续雾（与地形一致；原 6 档量化在俯视时会出现同心色弧）。
-	float fog_k = smoothstep(fog_near, fog_far, distance(v_world, cam_pos.xz));
-	ALBEDO *= (1.0 - fog_k);
-	EMISSION = mix(EMISSION, fog_color, fog_k);
-
+	vec3 packed_albedo;
+	vec3 packed_emission;
+	toon_pack_colors(col, col_shade, fog_color, fog_k, packed_albedo, packed_emission);
+	ALBEDO = packed_albedo;
+	EMISSION = packed_emission;
+	METALLIC = 0.0;
+	ROUGHNESS = 1.0;
+	SPECULAR = 0.0;
 	ALPHA = 1.0;
 }
 
-// S3 真方向光阴影：直射按 Lambert × 真实阴影可见度；影内辐照度换成同比例的冷暗色
-// （与地形真阴影/S1 草影同一深度与色相），不会因 ATTENUATION=0 变成纯黑剪影。
 void light() {
-	// 半包裹 Lambert：草叶法线朝上/侧向仍有层次，背光面不压成死黑；与地形平光风格同族。
-	float ndl = clamp(dot(NORMAL, LIGHT) * 0.70 + 0.30, 0.0, 1.0);
-	float vis = clamp(ATTENUATION, 0.0, 1.0);
-	vec3 sun = LIGHT_COLOR / PI;
-	DIFFUSE_LIGHT += mix(sun * shadow_ratio, sun * ndl, vis);
-	// 假 SSS + 菲涅尔边缘光（仅上半段）：sun_dir 是世界空间方向，VIEW 是视图空间视线，
-	// 必须先经 VIEW_MATRIX 转到视图空间再点乘；否则逆光方向与太阳/月亮完全错位。
-	vec3 V = normalize(VIEW);
-	vec3 sun_view = normalize((VIEW_MATRIX * vec4(normalize(sun_dir), 0.0)).xyz);
-	float upper = smoothstep(0.45, 0.95, v_h);
-	float back = pow(max(dot(V, -sun_view), 0.0), 2.5);
-	float sss = back * upper * sss_strength;
-	float fres = pow(1.0 - abs(dot(normalize(NORMAL), V)), fresnel_power) * upper * fresnel_strength;
-	// 影内/阴影里发光随可见度压低，避免逆光透光把草影洗白（昼夜变化中草影时隐时现的根因之一）。
-	DIFFUSE_LIGHT += (tip_color * sss + rim_color * fres) * mix(0.30, 1.0, vis);
+	float vis = clamp(ATTENUATION, 0.0, 1.0)
+			* toon_cloud_shadow(v_wpos, sun_dir, time);
+	DIFFUSE_LIGHT += LIGHT_COLOR * vis * TOON_LIGHT_GAIN;
 }

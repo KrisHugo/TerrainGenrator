@@ -1,4 +1,5 @@
 shader_type spatial;
+#include "res://shaders/toon_common.gdshaderinc"
 render_mode cull_back, fog_disabled, depth_draw_opaque, ambient_light_disabled;
 
 // 卡通地形（GPU 位移路径）。写实 PBR/GGX/高精度阴影全部不参与：
@@ -29,8 +30,6 @@ uniform float dither_amount = 0.004;
 uniform float tint_strength = 0.42;
 uniform float lod_fade = 1.0;
 // P5 连片草皮：地表连续草纹（世界空间确定性，沿风向缓慢漂移）
-uniform float time = 0.0;
-uniform vec2 wind_dir = vec2(0.82, 0.57);
 // S2 草地层（L0–L2 草叶脚下 + L3 100–300m 远景；300m+ 交回基础群系色）：
 // 颜色与草海同源（ToonStyle 色板：grass_root/tip/dry，与 GrassScatter.apply_theme 一致）。
 uniform vec3 grass_root_col = vec3(0.20, 0.34, 0.13);
@@ -59,60 +58,6 @@ varying vec3 v_wpos;
 varying vec3 v_wnormal;
 varying vec3 v_col;
 varying float v_biome;
-
-// 整数位运算哈希：世界坐标达 1e4~1e5 量级时 sin(dot(p,·)) 精度丢失出同心圆纹。
-// 全程整数运算、确定性、不受坐标量级影响，与 CPU 回退路径 hash21 完全一致。
-float hash21(vec2 p) {
-	uvec2 q = uvec2(ivec2(p)) * uvec2(374761393u, 668265263u);
-	uint h = q.x ^ q.y;
-	h = (h ^ (h >> 13u)) * 1274126177u;
-	h ^= h >> 16u;
-	return float(h & 0x00FFFFFFu) / 16777216.0;
-}
-// 连续值噪声：整数格点哈希 + smoothstep 插值。
-// 保留整数哈希的精确性（不受 1e5 世界坐标影响），但没有 floor 格子硬边，
-// 用它替换屏幕 dither 与 floor(cell) 点描——后者在夜色低对比下放大成同心圆纹。
-float vnoise(vec2 p) {
-	vec2 i = floor(p);
-	vec2 f = fract(p);
-	f = f * f * (3.0 - 2.0 * f);
-	float a = hash21(i);
-	float b = hash21(i + vec2(1.0, 0.0));
-	float c = hash21(i + vec2(0.0, 1.0));
-	float d = hash21(i + vec2(1.0, 1.0));
-	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-
-
-
-// ---- S1 草影：与 TerrainKernel.value_noise 逐位一致的哈希/值噪声 ----
-float k_hash2(int ix, int iz, int sd) {
-	uint h = uint(ix) * 374761393u + uint(iz) * 668265263u + uint(sd) * 1442695041u;
-	h = (h ^ (h >> 13u)) * 1274126177u;
-	return float(h ^ (h >> 16u)) / 4294967295.0;
-}
-float k_vnoise(vec2 p, int sd) {
-	vec2 fl = floor(p);
-	ivec2 i = ivec2(fl);
-	vec2 f = p - fl;
-	float u = f.x * f.x * f.x * (f.x * (f.x * 6.0 - 15.0) + 10.0);
-	float v = f.y * f.y * f.y * (f.y * (f.y * 6.0 - 15.0) + 10.0);
-	float a = k_hash2(i.x, i.y, sd);
-	float b = k_hash2(i.x + 1, i.y, sd);
-	float c = k_hash2(i.x, i.y + 1, sd);
-	float d = k_hash2(i.x + 1, i.y + 1, sd);
-	return (a + (b - a) * u) * (1.0 - v) + (c + (d - c) * u) * v;
-}
-// 4x4 有序抖动（与草海一致的屏幕空间固定路径，不随相机闪烁）。
-float bayer4(vec2 c) {
-	const float m[16] = float[16](
-		 0.0,  8.0,  2.0, 10.0,
-		12.0,  4.0, 14.0,  6.0,
-		 3.0, 11.0,  1.0,  9.0,
-		15.0,  7.0, 13.0,  5.0);
-	ivec2 p = ivec2(mod(floor(c), 4.0));
-	return m[p.y * 4 + p.x] / 16.0;
-}
 
 vec3 palette_color(float biome, int row) {
 	float b = clamp(floor(biome + 0.5), 0.0, 5.0);
@@ -165,7 +110,7 @@ void fragment() {
 	// 世界空间确定性面片抖动：切换 LOD / 换中心时同一块地仍取同一值。
 	// 连续低频斑驳（世界空间 95m 尺度），不再用屏幕 dither 或 floor(cell) 点描。
 	// 全程连续 → 相机移动/LOD 切换都不会出现格子跳变或同心圆。
-	float patch = vnoise(v_wpos.xz / 95.0) * 2.0 - 1.0;
+	float patch = toon_vnoise(v_wpos.xz / 95.0) * 2.0 - 1.0;
 
 	// 只有两道极窄过渡带：2~3 阶，像手绘分层而不是连续渐变。
 	float b1 = smoothstep(0.60 - band_width, 0.60 + band_width, ndl);
@@ -189,7 +134,7 @@ void fragment() {
 	float sx = max(vex, 0.001);
 	float ab0 = v_wpos.y - sea_level * sx;
 	float beach_y = beach_height * sx;
-	float bn = vnoise(v_wpos.xz / 27.0 + vec2(1.7, 4.2));
+	float bn = toon_vnoise(v_wpos.xz / 27.0 + vec2(1.7, 4.2));
 	float beach_top = beach_y + (bn - 0.5) * 1.3 * sx;
 	float sand_k = smoothstep(-2.0 * sx, -0.3 * sx, ab0)
 			* (1.0 - smoothstep(beach_top - 1.1 * sx, beach_top, ab0));
@@ -212,7 +157,7 @@ void fragment() {
 
 	// 低频色调偏移：按世界空间 160m 格取确定性档位，同一片草地 2~3 档绿。
 	// 不用原始混合色的连续比值做量化——那会沿气候等值线切出密集等高线纹。
-	float tone = vnoise(v_wpos.xz / 160.0 + vec2(3.7, -1.3));
+	float tone = toon_vnoise(v_wpos.xz / 160.0 + vec2(3.7, -1.3));
 	float tq = smoothstep(0.24, 0.36, tone) * 0.5 + smoothstep(0.60, 0.72, tone) * 0.5;
 	float ratio = 0.93 + 0.11 * tq;
 	float src_l = dot(v_col, vec3(0.3333));
@@ -226,37 +171,28 @@ void fragment() {
 	col *= 1.0 + patch * jitter_strength * 2.0 * lod_fade * face_fade;
 
 	// ---- S2 草地层（L0–L2 草叶脚下 + L3 100–300m 远景；300m+ 交回基础群系色 L4）----
-	// 1) S3：草色地表层由「适生条件」（群系/坡度/海拔）决定，不再被 85m 疏密覆盖阈值切硬边。
-	float grass_mask = 1.0 - smoothstep(0.25, 0.75, abs(biome - 1.0));
+	// 1) 草地层覆盖与草海 CoverageField 同源：260m/85m 覆盖场 × 坡度 × 海拔 × 海岸，
+	//    不再用「群系==草原」硬阈值 —— 森林/其他群系里能长草叶的地方，地表也铺同色草层，
+	//    草海在 L2→L3 交界处不会因下方突然换回深色群系色而露馅。
+	float g_cov_big = toon_kvnoise(v_wpos.xz / 260.0, map_seed + 1201);
+	float g_cov_mid = toon_kvnoise(v_wpos.xz / 85.0, map_seed + 1202);
+	float g_cov_d = g_cov_big * 0.72 + g_cov_mid * 0.28;
+	float g_cov_t = clamp((g_cov_d - cover_bias) / max(cover_width, 0.001), 0.0, 1.0);
+	float g_cover = g_cov_t * g_cov_t * (3.0 - 2.0 * g_cov_t);
+	float grass_mask = g_cover;
 	float g_slope = 1.0 - smoothstep(0.14, 0.44, 1.0 - n.y);
 	float g_ab = v_wpos.y - sea_level * sx;
 	float g_high = 1.0 - smoothstep(760.0, 1180.0, g_ab);
 	// 海岸排除：沙滩带及以上才长草（海滩/水下无草色地表层）
 	float g_shore = smoothstep(beach_y - 0.5 * sx, beach_y + beach_fade * sx, g_ab);
 	float g_low = (0.72 + 0.28 * smoothstep(0.0, 60.0, g_ab)) * g_shore;
-	float g_suit = grass_mask * g_slope * g_high * g_low;
-	float g_pres_suit = smoothstep(0.02, 0.42, g_suit);
-	// 2) 草色底：以草叶平均色为基准，叠连续低频色差 + 顺风风浪带（幅度小，不做大片硬分色）。
-	vec3 g_base = mix(mix(grass_root_col, grass_tip_col, 0.60), grass_dry_col, 0.07) * 0.94;
-	float gt1 = k_vnoise(v_wpos.xz / 48.0 + vec2(2.1, 7.3), map_seed + 1401);
-	float gt2 = k_vnoise(v_wpos.xz / 15.0 + vec2(8.7, 1.9), map_seed + 1403);
-	float gtone = mix(0.94, 1.12, clamp(gt1 * 0.6 + gt2 * 0.4, 0.0, 1.0));
-	vec2 gwd = normalize(wind_dir + vec2(1e-4, 0.0));
-	float gw = k_vnoise(v_wpos.xz * 0.028 - gwd * (time * 0.038), map_seed + 1402);
-	gtone *= 0.95 + 0.10 * gw;
-	vec3 gcol = g_base * gtone;
-	// 3) 细碎草簇斑点（约 2.6m / 1.1m 两级，阈值切碎，屏幕 bayer 抖边）：
-	//    亮尖（受光梢部）与暗坑（根/叶隙）都是零散小点，不连成大片迷彩色块。
-	float gs1 = vnoise(v_wpos.xz * 0.40 + vec2(5.3, 2.1));
-	float gs2 = vnoise(v_wpos.xz * 0.92 + vec2(1.7, 9.4));
-	float gsp = gs1 * 0.56 + gs2 * 0.44 + (bayer4(FRAGCOORD.xy) - 0.5) * 0.07;
-	float g_dark_sp = 1.0 - smoothstep(0.26, 0.36, gsp);
-	float g_lit_sp = smoothstep(0.63, 0.73, gsp);
-	gcol = mix(gcol, grass_root_col * 0.72, g_dark_sp * 0.36);
-	gcol = mix(gcol, mix(grass_tip_col, grass_dry_col, 0.18) * 1.00, g_lit_sp * 0.36);
-	// 枯黄斑：少量低频黄斑，与草叶 dry_color 同色。
-	float gdry = smoothstep(0.62, 0.76, vnoise(v_wpos.xz * 0.048 + vec2(4.1, 8.3))) * 0.22;
-	gcol = mix(gcol, grass_dry_col, gdry * 0.50);
+	float g_suit = g_cover * g_slope * g_high * g_low;
+	float g_pres_suit = smoothstep(0.03, 0.50, g_suit);
+	// 2) 草色底：与草海/稀疏草共用 toon_common.gdshaderinc 的 toon_grass_col，
+	//    地表草层（L3）与草叶几何使用同一世界坐标色场，100m 过渡不再露馅。
+	vec3 gcol = toon_grass_col(v_wpos.xz, grass_root_col, grass_tip_col, grass_dry_col,
+			map_seed, time, wind_dir, toon_bayer4(FRAGCOORD.xy));
+	// 3) 细碎草簇斑点已包含在 toon_grass_col 内。
 	// 4) 混入地表：300m 内保留草地层，最后 45m 渐隐回基础群系色（L4）。
 	float g_band = 1.0 - smoothstep(grass_ground_end - grass_ground_fade, grass_ground_end, dist);
 	col = mix(col, gcol, clamp(g_pres_suit * grass_ground_strength * g_band, 0.0, 1.0));
@@ -267,8 +203,8 @@ void fragment() {
 	// ---- S1 风格化草影（零额外 pass）----
 	// 1) 与 _grass_cover / CoverageField 同源的世界低频覆盖（260m + 85m），
 	//    草海所在处地面才落影；再叠草群系 / 坡度 / 海拔门槛近似草密度。
-	float sh_big = k_vnoise(v_wpos.xz / 260.0, map_seed + 1201);
-	float sh_mid = k_vnoise(v_wpos.xz / 85.0, map_seed + 1202);
+	float sh_big = toon_kvnoise(v_wpos.xz / 260.0, map_seed + 1201);
+	float sh_mid = toon_kvnoise(v_wpos.xz / 85.0, map_seed + 1202);
 	float sh_d = sh_big * 0.72 + sh_mid * 0.28;
 	float sh_t = clamp((sh_d - cover_bias) / max(cover_width, 0.001), 0.0, 1.0);
 	float sh_cover = sh_t * sh_t * (3.0 - 2.0 * sh_t);
@@ -277,9 +213,12 @@ void fragment() {
 	float sh_high = 1.0 - smoothstep(760.0, 1180.0, sh_ab);
 	float sh_shore = smoothstep(beach_y - 0.5 * sx, beach_y + beach_fade * sx, sh_ab);
 	float sh_low = (0.72 + 0.28 * smoothstep(0.0, 60.0, sh_ab)) * sh_shore;
-	float sh_dens = sh_cover * grass_mask * sh_slope * sh_high * sh_low * 0.70;
+	float sh_dens = sh_cover * sh_slope * sh_high * sh_low * 0.70;
 	float sh_far = 1.0 - smoothstep(110.0, 240.0, dist);
+	// S3 真实草簇阴影覆盖近景 15~100m；S1 风格化投影草影只在真实阴影范围之外接管
+	// （sh_far_zone），二者不叠加；近景接触 AO 不经过 sh_far_zone，始终保留。
 	float sh_gate = smoothstep(0.04, 0.34, sh_dens) * sh_far;
+	float sh_far_zone = smoothstep(80.0, 150.0, dist);
 	if (sh_gate > 0.001) {
 		// 2) 地面草影：沿太阳投影偏移采样草簇（草高 × 1/tan 高度角），带阵风轻摆；
 		//    地面点 p + 太阳方向×影长 正是投下这影子的草的位置。
@@ -289,18 +228,18 @@ void fragment() {
 		float sh_wind = sin(time * 1.15 + dot(v_wpos.xz, wind_dir) * 0.07);
 		vec2 sh_p = v_wpos.xz + sh_sh * sh_len + wind_dir * (sh_wind * 0.42);
 		// 草簇尺度（~1.2m / ~0.4m）：细碎成簇的斑点影，而不是大片阴云。
-		float sh_c1 = vnoise(sh_p * 0.83 + vec2(2.3, 5.1));
-		float sh_c2 = vnoise(sh_p * 2.35 + vec2(7.7, 1.9));
+		float sh_c1 = toon_vnoise(sh_p * 0.83 + vec2(2.3, 5.1));
+		float sh_c2 = toon_vnoise(sh_p * 2.35 + vec2(7.7, 1.9));
 		float sh_field = sh_c1 * 0.66 + sh_c2 * 0.34;
 		// 两阶色块 + 屏幕空间抖边（与草海/雾的量化风格一致）；草越密影越满。
 		// 斑驳收敛：阈值略抬（影块更疏）+ 抖边带宽，避免整片草地变成黑白碎斑。
 		float sh_dn = clamp(sh_dens * 1.35, 0.0, 1.0);
 		float sh_q1 = 0.56 + 0.13 * (1.0 - sh_dn);
 		float sh_q2 = sh_q1 + 0.15;
-		float sh_jit = (bayer4(FRAGCOORD.xy) - 0.5) * 0.09;
+		float sh_jit = (toon_bayer4(FRAGCOORD.xy) - 0.5) * 0.09;
 		float sh_s1 = smoothstep(sh_q1 - 0.045 + sh_jit, sh_q1 + 0.045 + sh_jit, sh_field);
 		float sh_s2 = smoothstep(sh_q2 - 0.045 + sh_jit, sh_q2 + 0.045 + sh_jit, sh_field);
-		float sh_k = (0.60 * sh_s1 + 0.40 * sh_s2) * sh_gate;
+		float sh_k = (0.60 * sh_s1 + 0.40 * sh_s2) * sh_gate * sh_far_zone;
 		if (sh_k > 0.002) {
 			// 暗部以冷暗为主、少量混入调色板 shadow 色（保色相，不发紫）。
 			vec3 sh_col = palette_color(biome, 0);
@@ -310,7 +249,7 @@ void fragment() {
 		// 3) 近景接触阴影：草根周围地面按密度压暗一圈（细碎根影），让草「扎」在地上。
 		float sh_near = 1.0 - smoothstep(8.0, 26.0, dist);
 		if (sh_near > 0.001) {
-			float sh_root = smoothstep(0.38, 0.62, vnoise(v_wpos.xz * 1.55 + vec2(3.1, 8.7)));
+			float sh_root = smoothstep(0.38, 0.62, toon_vnoise(v_wpos.xz * 1.55 + vec2(3.1, 8.7)));
 			float sh_contact = sh_near * smoothstep(0.04, 0.34, sh_dens) * (0.35 + 0.65 * sh_root);
 			col = mix(col, col * vec3(0.70, 0.77, 0.72),
 					clamp(sh_contact * grass_shadow_contact, 0.0, 1.0));
@@ -319,7 +258,7 @@ void fragment() {
 
 
 	// 形状化高光：阈值化成块状亮斑，不做 GGX 连续衰减。
-	float gnoise = vnoise(v_wpos.xz / 32.0 + vec2(11.0, 7.0));
+	float gnoise = toon_vnoise(v_wpos.xz / 32.0 + vec2(11.0, 7.0));
 	float glint = smoothstep(0.84, 0.92, ndl) * smoothstep(0.62, 0.74, gnoise);
 	col += vec3(0.14, 0.12, 0.08) * glint * lod_fade;
 
@@ -329,24 +268,13 @@ void fragment() {
 	vec3 col_cast = mix(col, cast_tint, clamp(cast_shadow_strength, 0.0, 1.0));
 
 	// 高度 + 距离的色带雾：远景直接融进天空色，顺带藏掉 LOD 环边界。
+	// 统一雾链路：所有受光材质同一 fog_near/fog_far、同一 sRGB→线性打包路径。
 	float f = smoothstep(fog_near, fog_far, dist);
-	float lowland = 1.0 - smoothstep(sea_level + 60.0, sea_level + 1100.0, v_wpos.y);
-	f = clamp(f * (1.0 + 0.5 * lowland), 0.0, 1.0);
-	// S2：取消 6 档雾量化 —— 高空俯视时量化会在 100~300m 切出一圈圈同心色弧。
-	vec3 col_lit_s = mix(col, fog_color, f);
-	vec3 col_sh_s = mix(col_cast, fog_color, f);
-
-	// P8：色板 LUT 与 fog_color 都是 sRGB 编码值（Color.html / 手填 Color），
-	// 而 ALBEDO 要的是线性值。缺这一步会让 Godot 输出阶段再做一次 linear→sRGB，
-	// 于是夜色本应很暗的 #3C5C63 被二次提亮成灰白（实测 texel .235→显示 .52）。
-	vec3 lin_lit = pow(max(col_lit_s, vec3(0.0)), vec3(2.2));
-	vec3 lin_sh = pow(max(col_sh_s, vec3(0.0)), vec3(2.2));
-	// S3 两色打包：ALBEDO 承载「亮部增量」、EMISSION 承载「暗部底色」；
-	// 自定义 light() 输出 LIGHT_COLOR×阴影可见度 → 最终 = mix(暗部, 亮部, 可见度)。
-	// 阴影 map 命中时精确落到色板暗部配色，而不是简单乘黑。
-	lin_sh = min(lin_sh, lin_lit);
-	ALBEDO = max(lin_lit - lin_sh, vec3(0.0));
-	EMISSION = lin_sh;
+	vec3 packed_albedo;
+	vec3 packed_emission;
+	toon_pack_colors(col, col_cast, fog_color, f, packed_albedo, packed_emission);
+	ALBEDO = packed_albedo;
+	EMISSION = packed_emission;
 	SPECULAR = 0.0;
 	ROUGHNESS = 1.0;
 	METALLIC = 0.0;
@@ -374,6 +302,8 @@ void fragment() {
 // S3 真方向光：shadow map 可见度 + 太阳色/能量。片元已按 sun_dir 完成三阶色板选色，
 // 这里只把「亮部增量」按真实光照与阴影可见度混合：地面随昼夜/光向变化，影内仍是色板暗部。
 void light() {
-	float vis = clamp(ATTENUATION, 0.0, 1.0);
-	DIFFUSE_LIGHT += LIGHT_COLOR * vis / PI;
+	// 真方向光阴影 × 体积云影：全部受光材质共用同一条可见度公式。
+	float vis = clamp(ATTENUATION, 0.0, 1.0)
+			* toon_cloud_shadow(v_wpos, sun_dir, time);
+	DIFFUSE_LIGHT += LIGHT_COLOR * vis * TOON_LIGHT_GAIN;
 }
