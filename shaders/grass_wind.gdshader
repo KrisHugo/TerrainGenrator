@@ -1,7 +1,7 @@
 shader_type spatial;
 // 任务 3 + 任务 4：整片草浪 + 风格化光照。
 // 参考已读：L2 Spatial Shader / L3 my-grass / L4 Stylized Multimesh Grass / L6 Fresnel。
-render_mode cull_disabled, depth_prepass_alpha;
+render_mode cull_disabled, depth_prepass_alpha, ambient_light_disabled;
 
 // ---- 逐株数据（由 GrassScatter 写入 MultiMesh.INSTANCE_CUSTOM）----
 // r = 逐株相位种子（烘焙时由世界格 hash），g = 色调变体，b/a = 绝对世界 XZ。
@@ -49,6 +49,9 @@ uniform float self_shadow_scale = 0.21;    // 世界频率（1/m，约 5m 一簇
 uniform float self_shadow_sway = 0.42;     // 随风漂移速度（米/秒 等价）
 uniform float fresnel_strength = 0.28;   // 边缘光（上半段，去塑料感）
 uniform float fresnel_power = 4.0;
+// S3 真方向光阴影：落在真实 shadow map 里的草叶不是乘黑，而是把辐照度换到与地形
+// 真阴影/S1 草影同一冷暗比例（线性，乘太阳色/能量，黄昏/夜晚自动同步；偏蓝紫）。
+uniform vec3 shadow_ratio = vec3(0.31, 0.30, 0.49);
 uniform vec3 rim_color : source_color = vec3(1.0, 0.86, 0.52);
 uniform vec3 sun_dir = vec3(-0.6, 0.5, -0.62);
 uniform float terrain_normal_blend = 0.75; // 草法线向地形法线（实例 Y 轴）混合
@@ -380,7 +383,9 @@ void fragment() {
 	// 根部/内叶比上梢更暗；风大时丛影略重（与地面草影同步摆动）。
 	sdrop *= mix(1.0, 0.62, smoothstep(0.35, 0.95, v_h));
 	sdrop *= 0.88 + 0.24 * smoothstep(0.15, 0.70, v_wind);
-	col *= 1.0 - sdrop;
+	// S3 色调统一：自身丛影不是单纯压黑，随影深略偏冷（与地面草影/真阴影同方向）。
+	float scool = clamp(sdrop / max(self_shadow_strength, 0.001), 0.0, 1.0);
+	col *= (1.0 - sdrop) * mix(vec3(1.0), vec3(0.90, 0.94, 1.09), scool);
 
 	ALBEDO = col;
 	METALLIC = 0.0;
@@ -419,4 +424,14 @@ void fragment() {
 	EMISSION = mix(EMISSION, fog_color, fog_k);
 
 	ALPHA = 1.0;
+}
+
+// S3 真方向光阴影：直射按 Lambert × 真实阴影可见度；影内辐照度换成同比例的冷暗色
+// （与地形真阴影/S1 草影同一深度与色相），不会因 ATTENUATION=0 变成纯黑剪影。
+void light() {
+	// 半包裹 Lambert：草叶法线朝上/侧向仍有层次，背光面不压成死黑；与地形平光风格同族。
+	float ndl = clamp(dot(NORMAL, LIGHT) * 0.70 + 0.30, 0.0, 1.0);
+	float vis = clamp(ATTENUATION, 0.0, 1.0);
+	vec3 sun = LIGHT_COLOR / PI;
+	DIFFUSE_LIGHT += mix(sun * shadow_ratio, sun * ndl, vis);
 }

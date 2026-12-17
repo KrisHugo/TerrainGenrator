@@ -164,9 +164,15 @@ const SHADER_PARAMS: Dictionary = {
 	"grass_self_shadow_scale": 0.21,    # 丛影世界频率（1/m，约 5m 一簇）
 	"grass_self_shadow_sway": 0.42,     # 丛影随风的漂移速度（米/秒 等价）
 	# 2) 地面草影（沿 sun_dir 投影的两阶草簇影）+ 3) 近景接触阴影
-	"grass_shadow_strength": 0.48,      # 地面草影压暗强度
+	"grass_shadow_strength": 0.78,      # 地面草影压暗强度（与 cast_shadow_strength 同配方同深度）
 	"grass_shadow_contact": 0.20,       # 草根接触阴影强度（近景一圈）
 	"grass_shadow_proj": 1.5,           # 草高×1/tan(太阳高度角) 的投影长度系数
+	# S3 真方向光阴影：地形 shadow map 命中处落到与 S1 地面草影同一套冷暗配方；
+	# 草叶被真阴影命中时，辐照度按同一线性比例压到冷暗部（乘太阳色/能量，昼夜同步）。
+	"cast_shadow_strength": 0.78,       # 地形真阴影强度（0=不压暗 1=完全落到暗部色）
+	"grass_shadow_ratio_r": 0.31,       # 草叶影内辐照度比例（线性；≈ 地形 cast_tint 线性深度）
+	"grass_shadow_ratio_g": 0.30,
+	"grass_shadow_ratio_b": 0.49,
 }
 
 

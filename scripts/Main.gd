@@ -194,7 +194,10 @@ func _apply_look(bundle: Dictionary, live: bool, refresh_palette: bool = true) -
 
 	# ---- 太阳灯 / 月光：方向来自同一包，夜里自动变成月光 ----
 	var d: Vector3 = bundle.get("light_dir", bundle.get("sun_dir", Vector3.DOWN))
-	sun.look_at(sun.global_position + d, Vector3.UP)
+	# S3：bundle 的 light_dir 是「指向太阳/月亮」的方向（与地形 sun_dir / 天空发光体同向）。
+	# DirectionalLight3D 沿本地 -Z 发光，look_at 又把 -Z 对准目标 —— 因此目标要放在
+	# 反向（-d），光才真正从太阳射向地面；原先 +d 把光源放到了地底下（真实阴影/受光全失效）。
+	sun.look_at(sun.global_position - d, Vector3.UP)
 	sun.light_color = bundle.get("sun_color", Color.WHITE)
 	sun.light_energy = float(bundle.get("sun_energy", 1.0))
 

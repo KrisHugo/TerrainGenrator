@@ -304,9 +304,15 @@ func _static_checks() -> void:
 			"GrassScatter.apply_theme 向草材质注入自身影参数")
 	_check(tw.contains("\"map_seed\"") and tw.contains("\"cover_bias\"") and tw.contains("grass_shadow_proj"),
 			"terrain_inject", "TerrainWorld 注入 seed/覆盖阈值/草影参数")
-	# 仍为零额外 pass：不打开投影/不新增光照节点。
-	_check(ts.contains("render_mode unshaded") and not gw.contains("cast_shadow"),
-			"no_extra_pass", "地形仍 unshaded、草材质仍无 cast_shadow 投射（纯片元着色）")
+	# S3：草影仍是零额外 pass（草不投影），但地形已按 S2 计划改真方向光受影：
+	# 自定义 light() 读 shadow map 可见度 + 双色打包，暗部与 S1 共用同一冷暗配方。
+	_check(ts.contains("render_mode cull_back, fog_disabled, depth_draw_opaque, ambient_light_disabled")
+			and not ts.contains("render_mode unshaded")
+			and ts.contains("void light()") and ts.contains("cast_shadow_strength")
+			and tc.contains("void light()") and tc.contains("cast_shadow_strength")
+			and not gw.contains("cast_shadow")
+			and gw.contains("void light()") and gw.contains("shadow_ratio"),
+			"no_extra_pass", "S3：草影无额外 pass（草不投影）；地形/草改真方向光受影，暗部与 S1 草影同配方")
 
 
 func _run() -> void:

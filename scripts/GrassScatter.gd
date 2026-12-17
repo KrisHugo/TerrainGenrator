@@ -1613,6 +1613,11 @@ func apply_theme(theme_name: String) -> void:
 		mat.set_shader_parameter("tip_color", tip_col)
 		mat.set_shader_parameter("dry_color", dry_col)
 		mat.set_shader_parameter("rim_color", rim_col)
+		# S3 真方向光阴影：影内辐照度换成冷暗比例（与地形真阴影/S1 草影同色调、同深度）。
+		mat.set_shader_parameter("shadow_ratio", Vector3(
+			float(p.get("grass_shadow_ratio_r", 0.31)),
+			float(p.get("grass_shadow_ratio_g", 0.30)),
+			float(p.get("grass_shadow_ratio_b", 0.49))))
 		mat.set_shader_parameter("sun_dir", sun.normalized())
 		mat.set_shader_parameter("wind_direction", wind)
 		mat.set_shader_parameter("wind_strength",

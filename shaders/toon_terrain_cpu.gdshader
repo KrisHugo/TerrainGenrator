@@ -1,5 +1,5 @@
 shader_type spatial;
-render_mode unshaded, cull_back, fog_disabled, depth_draw_opaque;
+render_mode cull_back, fog_disabled, depth_draw_opaque, ambient_light_disabled;
 
 // 卡通地形（CPU 网格回退路径）。顶点色 rgb=群系色，a=群系 id；无需高度纹理。
 uniform sampler2D palette_tex : filter_nearest, repeat_disable;
@@ -33,9 +33,11 @@ uniform float grass_ground_fade = 110.0;
 uniform int map_seed = 1;
 uniform float cover_bias = 0.28;
 uniform float cover_width = 0.16;
-uniform float grass_shadow_strength = 0.48;
+uniform float grass_shadow_strength = 0.78;
 uniform float grass_shadow_contact = 0.20;
 uniform float grass_shadow_proj = 1.5;
+// S3 真方向光阴影：shadow map 命中处落到与 S1 地面草影同一套冷暗配方。
+uniform float cast_shadow_strength = 0.78;
 // 调试可视化：0=正常 1=LOD环着色 2=法向 3=色板索引 4=斑驳密度 6=草地覆盖
 uniform int debug_view = 0;
 uniform vec3 debug_tint = vec3(1.0, 0.0, 0.0);
@@ -165,19 +167,14 @@ void fragment() {
 	col *= 1.0 + patch * jitter_strength * 2.0 * lod_fade * face_fade;
 
 	// ---- S2 草地层（L0–L2 草叶脚下 + L3 100–300m 远景；300m+ 交回基础群系色 L4）----
-	// 1) 与草几何同源的覆盖场（260m + 85m 噪声 + 群系/坡度/海拔门槛），决定哪里是草底色。
+	// 1) S3：草色地表层由「适生条件」（群系/坡度/海拔）决定，不再被 85m 疏密覆盖阈值切硬边。
 	float grass_mask = 1.0 - smoothstep(0.25, 0.75, abs(biome - 1.0));
-	float g_big = k_vnoise(v_wpos.xz / 260.0, map_seed + 1201);
-	float g_mid = k_vnoise(v_wpos.xz / 85.0, map_seed + 1202);
-	float g_d = g_big * 0.72 + g_mid * 0.28;
-	float g_t = clamp((g_d - cover_bias) / max(cover_width, 0.001), 0.0, 1.0);
-	float g_cover = g_t * g_t * (3.0 - 2.0 * g_t);
 	float g_slope = 1.0 - smoothstep(0.14, 0.44, 1.0 - n.y);
 	float g_ab = v_wpos.y - sea_level * max(vex, 0.001);
 	float g_high = 1.0 - smoothstep(760.0, 1180.0, g_ab);
 	float g_low = 0.72 + 0.28 * smoothstep(0.0, 60.0, g_ab);
-	float g_dens = g_cover * grass_mask * g_slope * g_high * g_low * 0.70;
-	float g_pres = smoothstep(0.010, 0.14, g_dens);
+	float g_suit = grass_mask * g_slope * g_high * g_low;
+	float g_pres_suit = smoothstep(0.02, 0.42, g_suit);
 	// 2) 草色底：以草叶平均色为基准，叠连续低频色差 + 顺风风浪带（幅度小，不做大片硬分色）。
 	vec3 g_base = mix(mix(grass_root_col, grass_tip_col, 0.60), grass_dry_col, 0.07) * 0.94;
 	float gt1 = k_vnoise(v_wpos.xz / 48.0 + vec2(2.1, 7.3), map_seed + 1401);
@@ -201,7 +198,7 @@ void fragment() {
 	gcol = mix(gcol, grass_dry_col, gdry * 0.50);
 	// 4) 混入地表：300m 内保留草地层，最后 45m 渐隐回基础群系色（L4）。
 	float g_band = 1.0 - smoothstep(grass_ground_end - grass_ground_fade, grass_ground_end, dist);
-	col = mix(col, gcol, clamp(g_pres * grass_ground_strength * g_band, 0.0, 1.0));
+	col = mix(col, gcol, clamp(g_pres_suit * grass_ground_strength * g_band, 0.0, 1.0));
 	// 兼容调试视图 6/7 的变量名。
 	vec3 carpet_col = gcol;
 	float carpet_strength = grass_ground_strength;
@@ -262,25 +259,51 @@ void fragment() {
 	float glint = smoothstep(0.84, 0.92, ndl) * smoothstep(0.62, 0.74, gnoise);
 	col += vec3(0.14, 0.12, 0.08) * glint * lod_fade;
 
+	// S3 真方向光阴影：阴影 map 命中处的暗部配色。
+	// 与 S1 地面草影同一套「冷暗 + 一点调色板 shadow 色」配方，二者色调一致。
+	vec3 cast_tint = mix(col * 0.64, palette_color(biome, 0) * 0.50, 0.24);
+	vec3 col_cast = mix(col, cast_tint, clamp(cast_shadow_strength, 0.0, 1.0));
+
 	float f = smoothstep(fog_near, fog_far, dist);
 	float lowland = 1.0 - smoothstep(sea_level + 60.0, sea_level + 1100.0, v_wpos.y);
 	f = clamp(f * (1.0 + 0.5 * lowland), 0.0, 1.0);
 	// S2：取消 6 档雾量化 —— 高空俯视时量化会在 100~300m 切出一圈圈同心色弧。
-	col = mix(col, fog_color, f);
+	vec3 col_lit_s = mix(col, fog_color, f);
+	vec3 col_sh_s = mix(col_cast, fog_color, f);
 	// P8：与 GPU 位移路径同式——色板/雾色是 sRGB 编码值，ALBEDO 要线性值，
 	// 输出阶段会再做 linear→sRGB；不转则夜色被二次提亮成灰白。
-	col = pow(max(col, vec3(0.0)), vec3(2.2));
+	vec3 lin_lit = pow(max(col_lit_s, vec3(0.0)), vec3(2.2));
+	vec3 lin_sh = pow(max(col_sh_s, vec3(0.0)), vec3(2.2));
+	// S3 两色打包：ALBEDO 承载「亮部增量」、EMISSION 承载「暗部底色」；
+	// 自定义 light() 输出 LIGHT_COLOR×阴影可见度 → 最终 = mix(暗部, 亮部, 可见度)。
+	lin_sh = min(lin_sh, lin_lit);
+	ALBEDO = max(lin_lit - lin_sh, vec3(0.0));
+	EMISSION = lin_sh;
+	SPECULAR = 0.0;
+	ROUGHNESS = 1.0;
+	METALLIC = 0.0;
 	// 调试可视化（正常渲染时 debug_view=0，零开销分支）
-	if (debug_view == 1) col = debug_tint;                       // LOD 环着色
-	else if (debug_view == 2) col = n * 0.5 + 0.5;               // 顶点法向
-	else if (debug_view == 3) col = vec3(biome / 5.0);            // 色板索引灰度
-	else if (debug_view == 4) col = vec3(patch * 0.5 + 0.5);     // 面片拼色/overdraw 密度
-	else if (debug_view == 6) col = vec3(grass_mask);              // P5 草地覆盖
-	else if (debug_view == 7) col = carpet_col;                    // P5 草皮底色调试
-	else if (debug_view == 8) {
-		bool ok = n.y >= walk_cos;
-		float steep = clamp((walk_cos - n.y) / max(walk_cos, 0.001), 0.0, 1.0);
-		col = ok ? vec3(0.18, 0.78, 0.30) : mix(vec3(0.90, 0.80, 0.20), vec3(0.88, 0.16, 0.12), steep);
+	if (debug_view != 0) {
+		vec3 dcol = vec3(0.0);
+		if (debug_view == 1) dcol = debug_tint;                       // LOD 环着色
+		else if (debug_view == 2) dcol = n * 0.5 + 0.5;               // 顶点法向
+		else if (debug_view == 3) dcol = vec3(biome / 5.0);            // 色板索引灰度
+		else if (debug_view == 4) dcol = vec3(patch * 0.5 + 0.5);     // 面片拼色/overdraw 密度
+		else if (debug_view == 6) dcol = vec3(grass_mask);              // P5 草地覆盖
+		else if (debug_view == 7) dcol = carpet_col;                    // P5 草皮底色调试
+		else if (debug_view == 8) {
+			bool ok = n.y >= walk_cos;
+			float steep = clamp((walk_cos - n.y) / max(walk_cos, 0.001), 0.0, 1.0);
+			dcol = ok ? vec3(0.18, 0.78, 0.30) : mix(vec3(0.90, 0.80, 0.20), vec3(0.88, 0.16, 0.12), steep);
+		}
+		ALBEDO = vec3(0.0);
+		EMISSION = dcol;
 	}
-	ALBEDO = col;
+}
+
+// S3 真方向光：shadow map 可见度 + 太阳色/能量。片元已按 sun_dir 完成三阶色板选色，
+// 这里只把「亮部增量」按真实光照与阴影可见度混合：地面随昼夜/光向变化，影内仍是色板暗部。
+void light() {
+	float vis = clamp(ATTENUATION, 0.0, 1.0);
+	DIFFUSE_LIGHT += LIGHT_COLOR * vis / PI;
 }

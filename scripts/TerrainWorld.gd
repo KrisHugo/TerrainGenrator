@@ -235,6 +235,7 @@ func _ready() -> void:
 	pm.subdivide_depth = 24
 	_sea_plane.mesh = pm
 	_sea_plane.material_override = _water_far_mat
+	_sea_plane.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	# 视觉海面压低 1.6m：拉开与地形岸线的深度差，配合 reverse_z 消除
 	# 远距离飞行时海面与地面之间的 z-fighting；物理海面仍在 sea，可正常站立。
 	_sea_plane.position = Vector3(center.x, sea - SEA_DROP, center.y)
@@ -250,6 +251,7 @@ func _ready() -> void:
 	npm.subdivide_depth = 60
 	_near_water.mesh = npm
 	_near_water.material_override = _water_near_mat
+	_near_water.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_near_water.position = Vector3(center.x, sea - SEA_DROP, center.y)
 	add_child(_near_water)
 
@@ -638,7 +640,9 @@ func _setup_decor() -> void:
 		mi.name = kind.capitalize()
 		mi.multimesh = mm
 		mi.material_override = _decor_mats[kind] as Material
-		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		# S3：树/石投真实方向光阴影（落到地形/草海），稀疏草仍由 S1 风格化草影负责。
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if kind != "grass" \
+				else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		_decor_root.add_child(mi)
 		var hull: MultiMeshInstance3D = MultiMeshInstance3D.new()
 		hull.name = kind.capitalize() + "Outline"
@@ -1457,9 +1461,11 @@ func _apply_palette_params(mat: ShaderMaterial) -> void:
 	mat.set_shader_parameter("map_seed", seed)
 	mat.set_shader_parameter("cover_bias", float(sp.get("grass_field_cover_bias", 0.28)))
 	mat.set_shader_parameter("cover_width", float(sp.get("grass_field_cover_width", 0.16)))
-	mat.set_shader_parameter("grass_shadow_strength", float(sp.get("grass_shadow_strength", 0.48)))
+	mat.set_shader_parameter("grass_shadow_strength", float(sp.get("grass_shadow_strength", 0.78)))
 	mat.set_shader_parameter("grass_shadow_contact", float(sp.get("grass_shadow_contact", 0.20)))
 	mat.set_shader_parameter("grass_shadow_proj", float(sp.get("grass_shadow_proj", 1.5)))
+	# S3 真方向光阴影：地形 shadow map 暗部强度（与 S1 草影同一套暗部配色）。
+	mat.set_shader_parameter("cast_shadow_strength", float(sp.get("cast_shadow_strength", 0.78)))
 
 
 ## 每环的 LOD 衰减：近环保留全部刻面/抖动，远环逐渐收敛避免噪点闪烁。
@@ -2696,6 +2702,7 @@ func _apply_ring(index: int, data: Dictionary) -> void:
 		wnode.name = "LakeSurface"
 		node.add_child(wnode)
 		wnode.material_override = _water_near_mat
+		wnode.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var wv: PackedVector3Array = data["lwverts"] if use_disp else data["wverts"]
 	if wv.is_empty():
 		wnode.mesh = null
