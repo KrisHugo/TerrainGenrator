@@ -392,19 +392,6 @@ void fragment() {
 	ROUGHNESS = 0.78;                 // 高粗糙度去塑料感
 	SPECULAR = 0.18;
 
-	// ---- 假 SSS + 菲涅尔：仅上半段（UV.y mask），根部不做 ----
-	float upper = smoothstep(0.45, 0.95, v_h);
-	vec3 V = normalize(VIEW);
-	vec3 N = normalize(NORMAL);
-	if (!FRONT_FACING) {
-		N = -N;
-	}
-	// 逆光：视线方向与太阳方向相反 ⇒ 透光最强。
-	float back = pow(max(dot(V, -normalize(sun_dir)), 0.0), 2.5);
-	float sss = back * upper * sss_strength;
-	float fres = pow(1.0 - abs(dot(N, V)), fresnel_power) * upper * fresnel_strength;
-	EMISSION += tip_color * sss + rim_color * fres;
-
 	// ---- S2：L2 低模 patch 在 74~100m 用屏幕空间 bayer 渐隐 ----
 	// 100m 外不画草几何，由地形着色器的草地层（L3，100–300m）无缝接住；不用整排 pop。
 	if (lod_tier == 2) {
@@ -434,4 +421,14 @@ void light() {
 	float vis = clamp(ATTENUATION, 0.0, 1.0);
 	vec3 sun = LIGHT_COLOR / PI;
 	DIFFUSE_LIGHT += mix(sun * shadow_ratio, sun * ndl, vis);
+	// 假 SSS + 菲涅尔边缘光（仅上半段）：sun_dir 是世界空间方向，VIEW 是视图空间视线，
+	// 必须先经 VIEW_MATRIX 转到视图空间再点乘；否则逆光方向与太阳/月亮完全错位。
+	vec3 V = normalize(VIEW);
+	vec3 sun_view = normalize((VIEW_MATRIX * vec4(normalize(sun_dir), 0.0)).xyz);
+	float upper = smoothstep(0.45, 0.95, v_h);
+	float back = pow(max(dot(V, -sun_view), 0.0), 2.5);
+	float sss = back * upper * sss_strength;
+	float fres = pow(1.0 - abs(dot(normalize(NORMAL), V)), fresnel_power) * upper * fresnel_strength;
+	// 影内/阴影里发光随可见度压低，避免逆光透光把草影洗白（昼夜变化中草影时隐时现的根因之一）。
+	DIFFUSE_LIGHT += (tip_color * sss + rim_color * fres) * mix(0.30, 1.0, vis);
 }

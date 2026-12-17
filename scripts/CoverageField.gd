@@ -64,10 +64,16 @@ static func sample(world_gx: int, world_gz: int, seed: int) -> Dictionary:
 	var low_boost: float = 0.72 + 0.28 * TerrainKernel.ss(h / 60.0)
 	# 群系调制只在 [0.85, 1.15] 内微调，避免把现有草海覆盖整体压低。
 	var biome_gain: float = clampf(0.85 + 0.30 * (wg + wf * 0.8), 0.85, 1.15)
+	# 海岸排除：h 只按 kernel 高度看（sea=0）：海面以下与沙滩带（beach_height 内）不长草，
+	# 向上 beach_fade 过渡到正常草海密度；内陆（h > beach_height + beach_fade）值逐位不变。
+	var beach_h: float = float(ToonStyle.SHADER_PARAMS.get("beach_height", 4.0))
+	var beach_fade: float = maxf(float(ToonStyle.SHADER_PARAMS.get("beach_fade", 1.8)), 0.01)
+	var shore: float = clampf((h - beach_h) / beach_fade, 0.0, 1.0)
+	shore = shore * shore * (3.0 - 2.0 * shore)
 	var grass_density: float = 0.0
-	if not ocean:
+	if not ocean and shore > 0.0:
 		grass_density = clampf(cover * climate * slope_cut * high_cut * low_boost
-				* biome_gain * DENSITY_GAIN, 0.0, 1.0)
+				* biome_gain * DENSITY_GAIN * shore, 0.0, 1.0)
 
 	# 互斥仲裁：草 / 木本 / 灌木 / 岩石权重归一到和为 1。
 	# 海洋 mask 直接清零；雪线以上让岩石/木本退场，坡度给岩石加权。
@@ -79,7 +85,7 @@ static func sample(world_gx: int, world_gz: int, seed: int) -> Dictionary:
 	var woody_prob: float = 0.0
 	var shrub_prob: float = 0.0
 	var rock_prob: float = 0.0
-	if not ocean and total > 0.0001:
+	if not ocean and shore > 0.0 and total > 0.0001:
 		woody_prob = clampf(a_woody / total, 0.0, 1.0)
 		shrub_prob = clampf(a_shrub / total, 0.0, 1.0)
 		rock_prob = clampf(a_rock / total, 0.0, 1.0)

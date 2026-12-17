@@ -22,7 +22,9 @@ const THEMES: Dictionary = {
 			["#8494C0", "#CFD8E8", "#FFF6DE"],  # snow
 			["#565C7E", "#918B88", "#C8BDAE"],  # rock
 		],
-		"sun_dir": Vector3(-0.84, 0.32, -0.44),
+		# 光向 = SkyLookModel.sample(anchors_for_theme(name)) 的 light_dir（正午 58° / 黄昏 8° / 月 22°）。
+		# 静态档的草/地形/装饰/草场与 Sun 灯必须同源，否则 SSS/高光/草影投影方向与真实光照错位。
+		"sun_dir": Vector3(0.246329, 0.848048, -0.469187),
 		"sun_color": Color(1.0, 0.94, 0.82),
 		"sun_energy": 1.0,
 		"ambient": Color(0.42, 0.50, 0.66),
@@ -48,7 +50,7 @@ const THEMES: Dictionary = {
 			["#8E7BA8", "#E4B9A6", "#FFE3BC"],
 			["#4E4568", "#8F7580", "#D6A990"],
 		],
-		"sun_dir": Vector3(-0.84, 0.30, -0.45),
+		"sun_dir": Vector3(-0.804904, 0.139173, -0.576853),
 		"sun_color": Color(1.0, 0.66, 0.42),
 		"sun_energy": 1.05,
 		"ambient": Color(0.38, 0.32, 0.52),
@@ -74,7 +76,7 @@ const THEMES: Dictionary = {
 			["#3F4C74", "#8796B6", "#D3DEF0"],
 			["#252C4A", "#535D70", "#8C99A6"],
 		],
-		"sun_dir": Vector3(0.42, 0.62, 0.66),
+		"sun_dir": Vector3(0.430994, 0.374607, -0.820923),
 		"sun_color": Color(0.66, 0.78, 1.0),
 		"sun_energy": 0.85,
 		"ambient": Color(0.20, 0.26, 0.44),
@@ -173,6 +175,10 @@ const SHADER_PARAMS: Dictionary = {
 	"grass_shadow_ratio_r": 0.31,       # 草叶影内辐照度比例（线性；≈ 地形 cast_tint 线性深度）
 	"grass_shadow_ratio_g": 0.30,
 	"grass_shadow_ratio_b": 0.49,
+	# 海岸带：海平面以上 beach_height 内铺沙滩色（地形着色器），这段高度不长草/不落地面草影，
+	# 草海覆盖场（CoverageField / grass_traits_at / GrassField / 稀疏草）同样以它为海岸排除阈值。
+	"beach_height": 4.0,               # 沙滩带顶（高于海平面，米，kernel 高度单位）
+	"beach_fade": 1.8,                 # 沙滩→草地过渡宽度（米）
 }
 
 

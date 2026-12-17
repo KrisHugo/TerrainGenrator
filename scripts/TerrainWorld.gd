@@ -147,17 +147,21 @@ var hydro_fade_width: float = 360.0
 const BASE_CACHE_MAX: int = 120000
 ## 视觉海面相对 sea 的下沉量（岸线不与水面共面）。物理海面仍在 sea。
 const SEA_DROP: float = 1.6
+## 远海平面相对近景水面的额外下沉：近景 Gerstner 波谷最低到 -wave_amp(1.4m)，
+## 两张面若同高，波谷会切到远平面上，在海上露出大块远海纯色多边形（看着像海里"凸起地形"）。
+## 取 1.8m（波幅 + 0.4m 余量）：远平面恒在近景波谷之下，绝不会反穿近景水面。
+const SEA_FAR_SINK: float = 1.8
 ## 水下顶点相对视觉海面(sea-SEA_DROP)的深度分离间隙。
 ## 关键：间隙不能再是全局常数——40m 常数会把近景浅滩也整体压下去，
 ## 岸线三角形变成 40m 水下断崖，沙滩/浅滩起伏完全看不见。
 ## 现在按【到环中心的 Chebyshev 距离】连续变化：
-##   r <= SEA_GAP_R0 (1440m, L0 外边界) → 2.4m，只比视觉海面低 0.8m，
-##       浅滩真实起伏完整保留；
+##   r <= SEA_GAP_R0 (1440m, L0 外边界) → 4.2m：必须大于 SEA_DROP+SEA_FAR_SINK(3.4m)+余量，
+##       否则 h≈0⁻ 的浅滩地形顶点会高于远海平面或近景波谷，从水里"凸"出来成为蓝色多边形；
 ##   1440m → 5760m (L1) 平滑升到 40m；
 ##   r >= SEA_GAP_R1 → 40m，远环保持原先根治 z-fighting 的分离量。
 ## 由于间隙只依赖世界坐标（共享中心 + 共享函数），相邻环在共边上取值
 ## 完全相同，T-junction 吸附照常有效，接缝仍为 0。
-const SEA_GAP_NEAR: float = 2.4
+const SEA_GAP_NEAR: float = 4.2
 const SEA_GAP_FAR: float = 40.0
 ## 间隙过渡半径随挡位缩放：近景浅滩保留，远环分离。
 var sea_gap_r0: float = 1440.0
@@ -238,7 +242,7 @@ func _ready() -> void:
 	_sea_plane.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	# 视觉海面压低 1.6m：拉开与地形岸线的深度差，配合 reverse_z 消除
 	# 远距离飞行时海面与地面之间的 z-fighting；物理海面仍在 sea，可正常站立。
-	_sea_plane.position = Vector3(center.x, sea - SEA_DROP, center.y)
+	_sea_plane.position = Vector3(center.x, sea - SEA_DROP - SEA_FAR_SINK, center.y)
 	add_child(_sea_plane)
 
 	# 近景水面：低密度网格承载 Gerstner 波与深度色带，
@@ -345,7 +349,8 @@ func _apply_water_theme(mat: ShaderMaterial) -> void:
 	mat.set_shader_parameter("water_deep", t["water_deep"])
 	mat.set_shader_parameter("foam_col", t["foam"])
 	mat.set_shader_parameter("glitter_col", t["glitter"])
-	mat.set_shader_parameter("sky_col", t["sky_low"])
+	# 掠射角天空反射色用天顶中段（sky_mid，仍是蓝调）：用 sky_low（地平线暖白）会把远海洗成一片灰白。
+	mat.set_shader_parameter("sky_col", t["sky_mid"])
 	# P0-1：雾色/雾距走统一入口，不再硬编码 900→900000（等于无雾）
 	ToonStyle.apply_fog(mat, _theme)
 
@@ -967,7 +972,8 @@ func _decor_build_thread(payload: Dictionary) -> void:
 			var wx: float = float(i) * step_m
 			var wz: float = float(j) * step_m
 			var h: float = _sample_height_from(rings, wx, wz)
-			if is_nan(h) or h < sea_v + 4.0:
+			var beach_h: float = float(ToonStyle.SHADER_PARAMS.get("beach_height", 4.0))
+			if is_nan(h) or h < sea_v + beach_h:
 				continue
 			var hx: float = _sample_height_from(rings, wx + step_m, wz)
 			var hz: float = _sample_height_from(rings, wx, wz + step_m)
@@ -977,7 +983,7 @@ func _decor_build_thread(payload: Dictionary) -> void:
 			if slope_sum > 14.0:
 				continue
 			var slope_fade: float = 1.0 - clampf(slope_sum / 14.0, 0.0, 1.0)
-			var water_fade: float = clampf((h - sea_v - 3.0) / 12.0, 0.0, 1.0)
+			var water_fade: float = clampf((h - sea_v - beach_h) / 9.0, 0.0, 1.0)
 			var r_kind: float = TerrainKernel.hash2(i + 5000, j + 5000, seed_v)
 			var kind: String = "grass"
 			if r_kind > 0.93:
@@ -1018,7 +1024,7 @@ func _decor_build_thread(payload: Dictionary) -> void:
 				if ext_far_grass and Vector2(px - cx, pz - cz).length() < 88.0:
 					continue
 				var ph: float = _sample_height_from(rings, px, pz)
-				if is_nan(ph) or ph < sea_v + 3.0:
+				if is_nan(ph) or ph < sea_v + beach_h:
 					continue
 				var r2: float = TerrainKernel.hash2(int(round(px * 0.1)) + n, int(round(pz * 0.1)) - n, seed_v + 11)
 				var sc: float
@@ -1147,8 +1153,15 @@ func grass_traits_at(wx: float, wz: float, world_y: float, slope01: float) -> Ve
 	# preset 影响气候带（通过 kernel_p 的湿度偏置），让不同预设的草海不同。
 	var preset_dry: float = clampf(float(kernel_p.get("erode_dry", 0.38)), 0.0, 1.0)
 	var climate: float = clampf(0.72 + 0.28 * (wet / maxf(preset_dry, 0.01)) * preset_dry, 0.55, 1.25)
-	var dens: float = clampf(climate * slope_cut * high_cut * low_boost, 0.0, 1.25)
-	var growth: float = clampf((0.62 + 0.73 * wet) * (0.70 + 0.30 * slope_cut) * low_boost, 0.55, 1.35)
+	# 海岸排除：海面以下与沙滩带（beach_height 内）不产草——growth=0 会让草海实例塌成零尺寸。
+	var vex_s: float = maxf(vertical_exaggeration, 0.001)
+	var beach_s: float = float(ToonStyle.SHADER_PARAMS.get("beach_height", 4.0))
+	var beach_f: float = maxf(float(ToonStyle.SHADER_PARAMS.get("beach_fade", 1.8)), 0.01)
+	var shore: float = clampf(((world_y - sea_y) / vex_s - beach_s) / beach_f, 0.0, 1.0)
+	shore = shore * shore * (3.0 - 2.0 * shore)
+	var dens: float = clampf(climate * slope_cut * high_cut * low_boost, 0.0, 1.25) * shore
+	var growth: float = clampf((0.62 + 0.73 * wet) * (0.70 + 0.30 * slope_cut) * low_boost,
+			0.55, 1.35) * shore
 	return Vector2(dens, growth)
 
 
@@ -1296,6 +1309,7 @@ func _field_gen_thread(payload: Dictionary) -> void:
 		var i1: int = ceili((x0 + chunk_m) / step_m)
 		var j0: int = floori(z0 / step_m)
 		var j1: int = ceili((z0 + chunk_m) / step_m)
+		var beach_h: float = float(ToonStyle.SHADER_PARAMS.get("beach_height", 4.0))
 		for j in range(j0, j1 + 1):
 			for i in range(i0, i1 + 1):
 				var wx: float = float(i) * step_m
@@ -1304,7 +1318,7 @@ func _field_gen_thread(payload: Dictionary) -> void:
 				if cover <= 0.02:
 					continue
 				var h: float = _sample_height_from(rings, wx, wz)
-				if is_nan(h) or h < sea_v + 2.0:
+				if is_nan(h) or h < sea_v + beach_h:
 					continue
 				var hx: float = _sample_height_from(rings, wx + step_m, wz)
 				var hz: float = _sample_height_from(rings, wx, wz + step_m)
@@ -1312,7 +1326,7 @@ func _field_gen_thread(payload: Dictionary) -> void:
 					continue
 				var slope: float = absf(hx - h) + absf(hz - h)
 				var slope_fade: float = 1.0 - clampf((slope - 4.0) / 8.0, 0.0, 1.0)
-				var water_fade: float = clampf((h - sea_v - 1.5) / 7.0, 0.0, 1.0)
+				var water_fade: float = clampf((h - sea_v - beach_h) / 2.5, 0.0, 1.0)
 				if slope_fade <= 0.0 or water_fade <= 0.0:
 					continue
 				if TerrainKernel.hash2(i * 3 - 11, j * 7 + 19, seed_v + 55) > slope_fade * water_fade:
@@ -1326,7 +1340,7 @@ func _field_gen_thread(payload: Dictionary) -> void:
 				var px: float = wx + jx * step_m * 0.75
 				var pz: float = wz + jz * step_m * 0.75
 				var ph: float = _sample_height_from(rings, px, pz)
-				if is_nan(ph) or ph < sea_v + 1.5:
+				if is_nan(ph) or ph < sea_v + beach_h:
 					continue
 				var ck: Vector2i = Vector2i(floori(px / chunk_m), floori(pz / chunk_m))
 				if ck != key:
@@ -1466,6 +1480,9 @@ func _apply_palette_params(mat: ShaderMaterial) -> void:
 	mat.set_shader_parameter("grass_shadow_proj", float(sp.get("grass_shadow_proj", 1.5)))
 	# S3 真方向光阴影：地形 shadow map 暗部强度（与 S1 草影同一套暗部配色）。
 	mat.set_shader_parameter("cast_shadow_strength", float(sp.get("cast_shadow_strength", 0.78)))
+	# 海岸沙滩带：海平面以上 beach_height 内铺沙色并停长草/停落地面草影（与 CoverageField 同参）。
+	mat.set_shader_parameter("beach_height", float(sp.get("beach_height", 4.0)))
+	mat.set_shader_parameter("beach_fade", float(sp.get("beach_fade", 1.8)))
 
 
 ## 每环的 LOD 衰减：近环保留全部刻面/抖动，远环逐渐收敛避免噪点闪烁。
@@ -1647,7 +1664,7 @@ func configure(p_new_seed: int, p_preset: String, p_hydro: bool, p_lod: bool) ->
 	use_lod = p_lod
 	_apply_config()
 	if _sea_plane != null:
-		_sea_plane.position.y = sea - SEA_DROP
+		_sea_plane.position.y = sea - SEA_DROP - SEA_FAR_SINK
 	if _near_water != null:
 		_near_water.position.y = sea - SEA_DROP
 	if _sea_body != null:
@@ -2284,12 +2301,20 @@ func _build_ring_thread(payload: Dictionary) -> Dictionary:
 			var wx: float = x0 + float(i) * step_m
 			var wz: float = z0 + float(j) * step_m
 			var ry: float = float(heights[k]) * vex
-			# 水下顶点与视觉海面做深度分离。间隙按半径连续变化：近景只 2.4m
+			# 水陆判定补高度：ocean 标记只来自大陆场 c<0，c>=0 但 h<=sea 的近岸/浅水格
+			# 若当陆地渲染，会以 h*vex 露出视觉海面(sea-SEA_DROP)形成"海边凸起"，
+			# 且着成陆地群系色。这里统一把 h<=sea 的顶点按海底处理（下沉 + 海洋色）。
+			var wet: bool = bool(oceans[k]) or float(heights[k]) <= sea
+			# 水下顶点与视觉海面做深度分离。间隙按半径连续变化：近景 4.2m
+			# （要压过远海面下沉 + 近景波浪谷，浅滩地形才不会从水面露出）
 			# （浅滩真实起伏保留），远环升到 40m（根治高空 grazing z-fighting）。
-			# 起伏完全保留（不是压平成同一高度）；陆地顶点(ocean=false)不动。
+			# 起伏完全保留（不是压平成同一高度）；陆地顶点(wet=false)不动。
 			# 同世界坐标的间隙由纯函数给出，共边两环取值相同 → 接缝仍为 0。
-			if bool(oceans[k]):
-				ry -= sea_gap_at(wx, wz, cx, cz, gap_r0, gap_r1)
+			if wet:
+				# 关键：以海平面为上限再下沉。kernel 的 ocean(c<0) 与高度并不同步，
+				# 近岸会出现 ocean=true 但 h=+0.1~+数米的格；只减 gap 仍会露出水面，
+				# 被着色成海洋蓝色/陆地群系色 → 海上"凸起"。
+				ry = minf(ry, sea) - sea_gap_at(wx, wz, cx, cz, gap_r0, gap_r1)
 			verts[k] = Vector3(wx, ry, wz)
 			cverts[k] = Vector3(wx, float(heights[k]) * vex, wz)
 			# 法线与坡度统一用 GRAD_STEP + 共享基础高度缓存，而不是各环自身的
@@ -2314,13 +2339,13 @@ func _build_ring_thread(payload: Dictionary) -> Dictionary:
 			var gz: float = (hzp - hzm) * vex / (2.0 * g_step)
 			var dp: int = k * 4
 			disp[dp] = float(heights[k])
-			disp[dp + 1] = 1.0 if bool(oceans[k]) else 0.0
+			disp[dp + 1] = 1.0 if wet else 0.0
 			disp[dp + 2] = gx
 			disp[dp + 3] = gz
 			norms[k] = Vector3(-gx, 1.0, -gz).normalized()
 			var slope01: float = _slope_from_grad(gx, gz)
 			var wts: Dictionary
-			if bool(oceans[k]):
+			if wet:
 				wts = {"ocean": 1.0}
 			else:
 				wts = TerrainKernel.biome_weights(tvals[k], mvals[k], 0.0, 0.0,
@@ -2338,7 +2363,7 @@ func _build_ring_thread(payload: Dictionary) -> Dictionary:
 				if wv > best_w:
 					best_w = wv
 					biome_id = TerrainParams.mat_id(str(key))
-			if bool(oceans[k]):
+			if wet:
 				biome_id = 0
 			var bidf: float = float(biome_id)
 			disp_col[dp] = col.r

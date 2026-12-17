@@ -9,6 +9,9 @@ uniform vec3 fog_color = vec3(0.74, 0.85, 0.91);
 uniform float fog_near = 900.0;
 uniform float fog_far = 900000.0;
 uniform float sea_level = 0.0;
+// 海岸带：海平面以上 beach_height 内铺沙滩色（沙=desert 三调色板）；见 toon_terrain.gdshader。
+uniform float beach_height = 4.0;
+uniform float beach_fade = 1.8;
 // 顶点是 CPU 烘焙的最终世界高度（已乘 vex）；高度分层阈值按基础高度设计，
 // 故需除以 vex 还原，与 GPU 顶点位移路径 h01 语义保持一致。
 uniform float vex = 1.8;
@@ -123,9 +126,15 @@ void fragment() {
 	// 量化成 6 档出低模色块观感，但没有屏幕空间的导数噪声。
 	vec3 n = normalize(v_wnormal);
 	vec3 sun = normalize(sun_dir);
-	float ndl = clamp(dot(n, sun) * 0.5 + 0.5, 0.0, 1.0);
+	// 色阶 key：方位跟随真实光向（太阳/月亮），仰角固定在 ~20°（与 GPU 位移路径同式），
+	// 避免正午/黄昏随仰角在三档色板间整片跳档；真实 sun 仍用于 S1 草影投影。
+	vec2 skxz = sun.xz;
+	float skl = length(skxz);
+	skxz = skl > 1e-5 ? skxz / skl : vec2(-0.886, -0.464);
+	vec3 key = normalize(vec3(skxz.x, 0.36, skxz.y));
+	float ndl = clamp(dot(n, key) * 0.5 + 0.5, 0.0, 1.0);
 	vec3 qn = normalize(floor(n * 6.0 + 0.5) / 6.0);
-	float facet_ndl = clamp(dot(qn, sun) * 0.5 + 0.5, 0.0, 1.0);
+	float facet_ndl = clamp(dot(qn, key) * 0.5 + 0.5, 0.0, 1.0);
 	// 连续低频斑驳（世界空间 95m 尺度），不再用屏幕 dither 或 floor(cell) 点描。
 	// 全程连续 → 相机移动/LOD 切换都不会出现格子跳变或同心圆。
 	float patch = vnoise(v_wpos.xz / 95.0) * 2.0 - 1.0;
@@ -146,6 +155,21 @@ void fragment() {
 	vec3 mid = palette_color(biome, 1);
 	vec3 bright = palette_color(biome, 2);
 	vec3 col = mix(mix(shadow, mid, b1), bright, b2);
+	// 海岸沙滩带（与 GPU 位移路径同式）：沙色三阶 + 滩线噪声 + 湿沙压暗。
+	float sx = max(vex, 0.001);
+	float ab0 = v_wpos.y - sea_level * sx;
+	float beach_y = beach_height * sx;
+	float bn = vnoise(v_wpos.xz / 27.0 + vec2(1.7, 4.2));
+	float beach_top = beach_y + (bn - 0.5) * 1.3 * sx;
+	float sand_k = smoothstep(-2.0 * sx, -0.3 * sx, ab0)
+			* (1.0 - smoothstep(beach_top - 1.1 * sx, beach_top, ab0));
+	if (sand_k > 0.001) {
+		vec3 sand = mix(mix(palette_color(3.0, 0), palette_color(3.0, 1), b1),
+				palette_color(3.0, 2), b2);
+		float wet_k = 1.0 - smoothstep(-0.4 * sx, 1.0 * sx, ab0);
+		sand = mix(sand, sand * vec3(0.80, 0.78, 0.76), wet_k * 0.60);
+		col = mix(col, sand, sand_k);
+	}
 	col *= 1.0 + (facet_ndl - ndl) * facet_strength * lod_fade;
 
 	float h01 = clamp((v_wpos.y / max(vex, 0.001) - sea_level) / 1400.0, 0.0, 1.0);
@@ -170,9 +194,10 @@ void fragment() {
 	// 1) S3：草色地表层由「适生条件」（群系/坡度/海拔）决定，不再被 85m 疏密覆盖阈值切硬边。
 	float grass_mask = 1.0 - smoothstep(0.25, 0.75, abs(biome - 1.0));
 	float g_slope = 1.0 - smoothstep(0.14, 0.44, 1.0 - n.y);
-	float g_ab = v_wpos.y - sea_level * max(vex, 0.001);
+	float g_ab = v_wpos.y - sea_level * sx;
 	float g_high = 1.0 - smoothstep(760.0, 1180.0, g_ab);
-	float g_low = 0.72 + 0.28 * smoothstep(0.0, 60.0, g_ab);
+	float g_shore = smoothstep(beach_y - 0.5 * sx, beach_y + beach_fade * sx, g_ab);
+	float g_low = (0.72 + 0.28 * smoothstep(0.0, 60.0, g_ab)) * g_shore;
 	float g_suit = grass_mask * g_slope * g_high * g_low;
 	float g_pres_suit = smoothstep(0.02, 0.42, g_suit);
 	// 2) 草色底：以草叶平均色为基准，叠连续低频色差 + 顺风风浪带（幅度小，不做大片硬分色）。
@@ -189,10 +214,10 @@ void fragment() {
 	float gs1 = vnoise(v_wpos.xz * 0.40 + vec2(5.3, 2.1));
 	float gs2 = vnoise(v_wpos.xz * 0.92 + vec2(1.7, 9.4));
 	float gsp = gs1 * 0.56 + gs2 * 0.44 + (bayer4(FRAGCOORD.xy) - 0.5) * 0.07;
-	float g_dark_sp = 1.0 - smoothstep(0.275, 0.335, gsp);
-	float g_lit_sp = smoothstep(0.665, 0.725, gsp);
-	gcol = mix(gcol, grass_root_col * 0.60, g_dark_sp * 0.52);
-	gcol = mix(gcol, mix(grass_tip_col, grass_dry_col, 0.18) * 1.03, g_lit_sp * 0.52);
+	float g_dark_sp = 1.0 - smoothstep(0.26, 0.36, gsp);
+	float g_lit_sp = smoothstep(0.63, 0.73, gsp);
+	gcol = mix(gcol, grass_root_col * 0.72, g_dark_sp * 0.36);
+	gcol = mix(gcol, mix(grass_tip_col, grass_dry_col, 0.18) * 1.00, g_lit_sp * 0.36);
 	// 枯黄斑：少量低频黄斑，与草叶 dry_color 同色。
 	float gdry = smoothstep(0.62, 0.76, vnoise(v_wpos.xz * 0.048 + vec2(4.1, 8.3))) * 0.22;
 	gcol = mix(gcol, grass_dry_col, gdry * 0.50);
@@ -212,9 +237,10 @@ void fragment() {
 	float sh_t = clamp((sh_d - cover_bias) / max(cover_width, 0.001), 0.0, 1.0);
 	float sh_cover = sh_t * sh_t * (3.0 - 2.0 * sh_t);
 	float sh_slope = 1.0 - smoothstep(0.14, 0.44, 1.0 - n.y);
-	float sh_ab = v_wpos.y - sea_level * max(vex, 0.001);
+	float sh_ab = v_wpos.y - sea_level * sx;
 	float sh_high = 1.0 - smoothstep(760.0, 1180.0, sh_ab);
-	float sh_low = 0.72 + 0.28 * smoothstep(0.0, 60.0, sh_ab);
+	float sh_shore = smoothstep(beach_y - 0.5 * sx, beach_y + beach_fade * sx, sh_ab);
+	float sh_low = (0.72 + 0.28 * smoothstep(0.0, 60.0, sh_ab)) * sh_shore;
 	float sh_dens = sh_cover * grass_mask * sh_slope * sh_high * sh_low * 0.70;
 	float sh_far = 1.0 - smoothstep(110.0, 240.0, dist);
 	float sh_gate = smoothstep(0.04, 0.34, sh_dens) * sh_far;
@@ -231,12 +257,12 @@ void fragment() {
 		float sh_c2 = vnoise(sh_p * 2.35 + vec2(7.7, 1.9));
 		float sh_field = sh_c1 * 0.66 + sh_c2 * 0.34;
 		// 两阶色块 + 屏幕空间抖边（与草海/雾的量化风格一致）；草越密影越满。
-		float sh_dn = clamp(sh_dens * 1.6, 0.0, 1.0);
-		float sh_q1 = 0.53 + 0.15 * (1.0 - sh_dn);
-		float sh_q2 = sh_q1 + 0.14;
-		float sh_jit = (bayer4(FRAGCOORD.xy) - 0.5) * 0.06;
-		float sh_s1 = smoothstep(sh_q1 - 0.030 + sh_jit, sh_q1 + 0.030 + sh_jit, sh_field);
-		float sh_s2 = smoothstep(sh_q2 - 0.030 + sh_jit, sh_q2 + 0.030 + sh_jit, sh_field);
+		float sh_dn = clamp(sh_dens * 1.35, 0.0, 1.0);
+		float sh_q1 = 0.56 + 0.13 * (1.0 - sh_dn);
+		float sh_q2 = sh_q1 + 0.15;
+		float sh_jit = (bayer4(FRAGCOORD.xy) - 0.5) * 0.09;
+		float sh_s1 = smoothstep(sh_q1 - 0.045 + sh_jit, sh_q1 + 0.045 + sh_jit, sh_field);
+		float sh_s2 = smoothstep(sh_q2 - 0.045 + sh_jit, sh_q2 + 0.045 + sh_jit, sh_field);
 		float sh_k = (0.60 * sh_s1 + 0.40 * sh_s2) * sh_gate;
 		if (sh_k > 0.002) {
 			// 暗部以冷暗为主、少量混入调色板 shadow 色（保色相，不发紫）。
